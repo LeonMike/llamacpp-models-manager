@@ -20,10 +20,14 @@ export const KNOWN_COMMON_KEYS = [
   'device',
   'mmproj-device',
   'split-mode',
+  'main-gpu',
   'reasoning',
   'parallel',
   'n-gpu-layers',
   'ctx-size',
+  'fit',
+  'fit-target',
+  'fit-ctx',
   'batch-size',
   'ubatch-size',
   'flash-attn',
@@ -36,6 +40,7 @@ export const KNOWN_COMMON_KEYS = [
   'frequency-penalty',
   'cache-type-k',
   'cache-type-v',
+  'load-mode',
   'chat-template',
   'reasoning-format',
   'system-prompt',
@@ -48,18 +53,22 @@ export const KNOWN_MODEL_KEYS = [
   'device',
   'mmproj-device',
   'split-mode',
+  'main-gpu',
   'parallel',
   'n-gpu-layers',
   'n-cpu-moe',
+  'n-cpu-ffn',
   'ctx-size',
+  'fit',
+  'fit-target',
+  'fit-ctx',
   'batch-size',
   'ubatch-size',
   'flash-attn',
   'tensor-split',
   'cache-type-k',
   'cache-type-v',
-  'no-mmap',
-  'mlock',
+  'load-mode',
   'temp',
   'top-p',
   'top-k',
@@ -111,12 +120,22 @@ function normalizeFlagKey(rawKey: string): string {
       return 'model-draft';
     case 'sm':
       return 'split-mode';
+    case 'mg':
+      return 'main-gpu';
     case 'np':
       return 'parallel';
     case 'dev':
       return 'device';
     case 'ncmoe':
       return 'n-cpu-moe';
+    case 'ncffn':
+      return 'n-cpu-ffn';
+    case 'fitt':
+      return 'fit-target';
+    case 'fitc':
+      return 'fit-ctx';
+    case 'lm':
+      return 'load-mode';
     default:
       return k;
   }
@@ -157,6 +176,7 @@ export function parsePresetIni(content: string): PresetConfigDocument {
 
   let currentSection = '*';
   const lines = content.split(/\r?\n/);
+  const legacyLoadFlags = new Map<string, { noMmap?: boolean; mlock?: boolean }>();
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
@@ -193,11 +213,47 @@ export function parsePresetIni(content: string): PresetConfigDocument {
     const key = normalizeFlagKey(rawKey);
     if (!key) continue;
 
+    // Migrate deprecated `no-mmap` and `mlock` keys into `load-mode`
+    if (key === 'no-mmap' || key === 'mlock') {
+      const parsedBool = parseTypedScalar(rawVal);
+      const entry = legacyLoadFlags.get(currentSection) ?? {};
+      if (key === 'no-mmap') {
+        entry.noMmap = parsedBool === true;
+      } else {
+        entry.mlock = parsedBool === true;
+      }
+      legacyLoadFlags.set(currentSection, entry);
+      continue;
+    }
+
     if (currentSection === '*') {
       assignCommonProperty(doc.common, key, rawVal, isValuelessLine);
     } else {
       const section = doc.models[currentSection];
       assignModelProperty(section, key, rawVal, isValuelessLine);
+    }
+  }
+
+  // Apply migrated legacy `no-mmap` / `mlock` -> `load-mode` when `load-mode` was not explicitly set
+  for (const [secName, flags] of legacyLoadFlags.entries()) {
+    const derivedLoadMode =
+      flags.noMmap && flags.mlock
+        ? 'mlock'
+        : flags.noMmap
+        ? 'none'
+        : flags.mlock
+        ? 'mmap+mlock'
+        : undefined;
+    if (!derivedLoadMode) continue;
+    if (secName === '*') {
+      if (doc.common['load-mode'] === undefined) {
+        doc.common['load-mode'] = derivedLoadMode;
+      }
+    } else {
+      const section = doc.models[secName];
+      if (section && section['load-mode'] === undefined) {
+        section['load-mode'] = derivedLoadMode;
+      }
     }
   }
 

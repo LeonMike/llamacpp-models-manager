@@ -551,5 +551,103 @@ spec-type = draft-mtp
     });
     expect(empty.renamed).toBe(false);
   });
+
+  it('parses, normalizes (ncffn -> n-cpu-ffn, mg -> main-gpu), and serializes n-cpu-ffn and main-gpu', () => {
+    const ini = `
+[*]
+jinja = true
+mg = 0
+
+[Llama-3-70B-Q4_K_M]
+model = /models/llama/Llama-3-70B/Q4_K_M/llama-3-70b.gguf
+n-gpu-layers = 99
+ncffn = 12
+main-gpu = 1
+`;
+    const parsed = parsePresetIni(ini);
+    expect(parsed.common['main-gpu']).toBe(0);
+    expect(parsed.common.custom).toEqual({});
+    expect(parsed.models['Llama-3-70B-Q4_K_M']?.['n-cpu-ffn']).toBe(12);
+    expect(parsed.models['Llama-3-70B-Q4_K_M']?.['main-gpu']).toBe(1);
+    expect(parsed.models['Llama-3-70B-Q4_K_M']?.custom).toEqual({});
+
+    const serialized = serializePresetIni(parsed);
+    expect(serialized).toContain('main-gpu = 0');
+    expect(serialized).toContain('main-gpu = 1');
+    expect(serialized).toContain('n-cpu-ffn = 12');
+    expect(serialized).not.toContain('ncffn');
+  });
+
+  it('parses, normalizes (fitt -> fit-target, fitc -> fit-ctx), and serializes fit options in [*] and [model]', () => {
+    const ini = `
+[*]
+fit = on
+fitt = 1024
+fitc = 8192
+
+[Dense-Model]
+model = /models/llama/Dense/Q4_K_M/dense.gguf
+fit = off
+fit-target = 512,512
+fit-ctx = 16384
+`;
+    const parsed = parsePresetIni(ini);
+    expect(parsed.common.fit).toBe('on');
+    expect(parsed.common['fit-target']).toBe(1024);
+    expect(parsed.common['fit-ctx']).toBe(8192);
+    expect(parsed.common.custom).toEqual({});
+
+    expect(parsed.models['Dense-Model']?.fit).toBe('off');
+    expect(parsed.models['Dense-Model']?.['fit-target']).toBe('512,512');
+    expect(parsed.models['Dense-Model']?.['fit-ctx']).toBe(16384);
+    expect(parsed.models['Dense-Model']?.custom).toEqual({});
+
+    const serialized = serializePresetIni(parsed);
+    expect(serialized).toContain('fit = on');
+    expect(serialized).toContain('fit-target = 1024');
+    expect(serialized).toContain('fit-ctx = 8192');
+    expect(serialized).toContain('fit = off');
+    expect(serialized).toContain('fit-target = 512,512');
+    expect(serialized).toContain('fit-ctx = 16384');
+  });
+
+  it('supports load-mode (and lm alias) and migrates legacy no-mmap / mlock flags', () => {
+    const ini = `
+[*]
+lm = auto
+
+[Model-Explicit]
+model = /models/m1.gguf
+load-mode = dio
+
+[Model-Legacy-NoMmap]
+model = /models/m2.gguf
+no-mmap = true
+
+[Model-Legacy-Mlock]
+model = /models/m3.gguf
+mlock = true
+
+[Model-Legacy-Both]
+model = /models/m4.gguf
+no-mmap = true
+mlock = true
+`;
+    const parsed = parsePresetIni(ini);
+    expect(parsed.common['load-mode']).toBe('auto');
+    expect(parsed.models['Model-Explicit']?.['load-mode']).toBe('dio');
+    expect(parsed.models['Model-Legacy-NoMmap']?.['load-mode']).toBe('none');
+    expect(parsed.models['Model-Legacy-NoMmap']?.custom).toEqual({});
+    expect(parsed.models['Model-Legacy-Mlock']?.['load-mode']).toBe('mmap+mlock');
+    expect(parsed.models['Model-Legacy-Both']?.['load-mode']).toBe('mlock');
+
+    const serialized = serializePresetIni(parsed);
+    expect(serialized).toContain('load-mode = auto');
+    expect(serialized).toContain('load-mode = dio');
+    expect(serialized).toContain('load-mode = none');
+    expect(serialized).toContain('load-mode = mmap+mlock');
+    expect(serialized).toContain('load-mode = mlock');
+    expect(serialized).not.toContain('no-mmap');
+  });
 });
 

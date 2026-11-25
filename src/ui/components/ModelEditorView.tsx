@@ -77,23 +77,32 @@ const HARDWARE_FIELDS: FieldSpec[] = [
   { key: 'device', label: 'device', description: 'Comma-separated list of devices to use (e.g. CUDA0,CUDA1)', isStringOnly: true },
   { key: 'mmproj-device', label: 'mmproj-device', description: 'Device(s) to use for offloading the multimodal projector (e.g. CUDA0,CPU)', isStringOnly: true },
   { key: 'split-mode', label: 'split-mode', description: 'How to split the model across multiple GPUs (none, layer, row)', isStringOnly: true },
+  { key: 'main-gpu', label: 'main-gpu', description: 'Main GPU index for scratch/small tensors or when split-mode is none (mg, e.g. 0, 1)' },
   { key: 'parallel', label: 'parallel', description: 'Number of parallel sequences / slots to decode simultaneously' },
   { key: 'n-gpu-layers', label: 'n-gpu-layers', description: 'GPU layers to offload (e.g. 99 or -1)' },
   { key: 'ctx-size', label: 'ctx-size', description: 'Context size in tokens (e.g. 8192, 32768)' },
+  { key: 'fit', label: 'fit', description: 'Auto-fit model & context to available device memory (on/off)' },
+  { key: 'fit-target', label: 'fit-target', description: 'Target free memory margin in MiB per device when fitting (fitt, e.g. 1024 or 1024,512)' },
+  { key: 'fit-ctx', label: 'fit-ctx', description: 'Minimum context size in tokens to preserve when auto-fitting (fitc, e.g. 4096, 16384)' },
   { key: 'batch-size', label: 'batch-size', description: 'Logical maximum batch size (b)' },
   { key: 'ubatch-size', label: 'ubatch-size', description: 'Physical micro-batch size (ub)' },
   { key: 'flash-attn', label: 'flash-attn', description: 'Enable Flash Attention (true/false/auto)' },
   { key: 'tensor-split', label: 'tensor-split', description: 'Multi-GPU split ratios (e.g. 3,1)', isStringOnly: true },
   { key: 'cache-type-k', label: 'cache-type-k', description: 'KV cache K type (f16, bf16, q8_0, q4_0, etc.)', isStringOnly: true },
   { key: 'cache-type-v', label: 'cache-type-v', description: 'KV cache V type (f16, bf16, q8_0, q4_0, etc.)', isStringOnly: true },
-  { key: 'no-mmap', label: 'no-mmap', description: 'Disable memory-mapping model file (true/false)', isBoolean: true },
-  { key: 'mlock', label: 'mlock', description: 'Lock model in RAM to prevent swapping (true/false)', isBoolean: true },
+  { key: 'load-mode', label: 'load-mode', description: 'Model loading mode (auto, none, mmap, mlock, mmap+mlock, dio)', isStringOnly: true },
 ];
 
 const MOE_HARDWARE_FIELD: FieldSpec = {
   key: 'n-cpu-moe',
   label: 'n-cpu-moe',
   description: 'Number of MoE (Mixture-of-Experts) layers to keep on CPU (ncmoe)',
+};
+
+const FFN_HARDWARE_FIELD: FieldSpec = {
+  key: 'n-cpu-ffn',
+  label: 'n-cpu-ffn',
+  description: 'Number of dense FFN layers to keep on CPU while keeping attention on GPU (ncffn)',
 };
 
 const MOE_FIELDS: FieldSpec[] = [
@@ -210,6 +219,7 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
 }) => {
   const draftEnabled = hasModelDraft(section);
   const moeEnabled = isMoe || section['n-cpu-moe'] !== undefined;
+  const ffnEnabled = !isMoe || section['n-cpu-ffn'] !== undefined;
 
   const categories = useMemo(() => {
     const base: Array<{ id: CategoryId; label: string }> = [
@@ -316,14 +326,22 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
     switch (effectiveCategory) {
       case 'core':
         return CORE_FIELDS;
-      case 'hardware':
-        return moeEnabled
+      case 'hardware': {
+        const extraOffloadFields: FieldSpec[] = [];
+        if (moeEnabled) {
+          extraOffloadFields.push(MOE_HARDWARE_FIELD);
+        }
+        if (ffnEnabled) {
+          extraOffloadFields.push(FFN_HARDWARE_FIELD);
+        }
+        return extraOffloadFields.length > 0
           ? [
-              ...HARDWARE_FIELDS.slice(0, 4),
-              MOE_HARDWARE_FIELD,
-              ...HARDWARE_FIELDS.slice(4),
+              ...HARDWARE_FIELDS.slice(0, 6),
+              ...extraOffloadFields,
+              ...HARDWARE_FIELDS.slice(6),
             ]
           : HARDWARE_FIELDS;
+      }
       case 'moe':
         return moeEnabled ? MOE_FIELDS : [];
       case 'sampling':
@@ -335,7 +353,7 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
       default:
         return [];
     }
-  }, [effectiveCategory, draftEnabled, moeEnabled]);
+  }, [effectiveCategory, draftEnabled, moeEnabled, ffnEnabled]);
 
   const updateEditing = (editing: boolean) => {
     setIsEditingField(editing);

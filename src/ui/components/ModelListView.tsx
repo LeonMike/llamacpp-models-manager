@@ -1363,6 +1363,11 @@ export const ModelListView: React.FC<ModelListViewProps> = ({
                         ncmoe:{sec['n-cpu-moe']}
                       </Text>
                     )}
+                    {sec['n-cpu-ffn'] !== undefined && (
+                      <Text color="yellow" underline={isSelected} wrap="truncate-end">
+                        ncffn:{sec['n-cpu-ffn']}
+                      </Text>
+                    )}
 
                     {(() => {
                       const st = testStatuses[sec.sectionId];

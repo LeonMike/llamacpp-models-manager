@@ -141,7 +141,7 @@ export interface OrganizationExecutionController {
 
 /**
  * Sentinel value stored in `custom[key]` when a custom flag is a valueless toggle/switch
- * that is passed straight-forward (e.g., `--no-webui` or `no-mmap` without `= value`).
+ * that is passed straight-forward (e.g., `--no-webui` or `no-warmup` without `= value`).
  */
 export const VALUELESS_FLAG_MARKER = '__TOGGLE_FLAG__';
 
@@ -177,10 +177,14 @@ export interface CommonPresetConfig {
   device?: string;
   'mmproj-device'?: string;
   'split-mode'?: string;
+  'main-gpu'?: number | string;
   reasoning?: string;
   parallel?: number | string;
   'n-gpu-layers'?: number | string;
   'ctx-size'?: number | string;
+  fit?: boolean | string;
+  'fit-target'?: number | string;
+  'fit-ctx'?: number | string;
   'batch-size'?: number | string;
   'ubatch-size'?: number | string;
   'flash-attn'?: boolean | string;
@@ -193,6 +197,7 @@ export interface CommonPresetConfig {
   'frequency-penalty'?: number | string;
   'cache-type-k'?: string;
   'cache-type-v'?: string;
+  'load-mode'?: string;
   'chat-template'?: string;
   'reasoning-format'?: string;
   'system-prompt'?: string;
@@ -209,18 +214,22 @@ export interface ModelPresetSection {
   device?: string;
   'mmproj-device'?: string;
   'split-mode'?: string;
+  'main-gpu'?: number | string;
   parallel?: number | string;
   'n-gpu-layers'?: number | string;
   'n-cpu-moe'?: number | string;
+  'n-cpu-ffn'?: number | string;
   'ctx-size'?: number | string;
+  fit?: boolean | string;
+  'fit-target'?: number | string;
+  'fit-ctx'?: number | string;
   'batch-size'?: number | string;
   'ubatch-size'?: number | string;
   'flash-attn'?: boolean | string;
   'tensor-split'?: string;
   'cache-type-k'?: string;
   'cache-type-v'?: string;
-  'no-mmap'?: boolean | string;
-  mlock?: boolean | string;
+  'load-mode'?: string;
 
   // Sampling & Generation
   temp?: number | string;

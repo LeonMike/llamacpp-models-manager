@@ -45,6 +45,12 @@ describe('model-tester (llama cli configuration test runner)', () => {
       model: '/models/qwen3/Qwen3-14B/Q4_K_M/Qwen3-14B-Q4_K_M.gguf',
       'model-draft': '/models/qwen3/Qwen3-14B/Qwen3-14B-mtp-Q8_0.gguf',
       'n-gpu-layers': 99,
+      'n-cpu-ffn': 8,
+      'main-gpu': 1,
+      fit: 'on',
+      'fit-target': 512,
+      'fit-ctx': 16384,
+      'load-mode': 'mmap+mlock',
       'spec-draft-n-max': 16,
       'spec-type': 'draft-mtp',
       custom: {
@@ -64,6 +70,18 @@ describe('model-tester (llama cli configuration test runner)', () => {
     expect(built.args).toContain('adapter.gguf');
     expect(built.args).toContain('--model');
     expect(built.args).toContain('/models/qwen3/Qwen3-14B/Q4_K_M/Qwen3-14B-Q4_K_M.gguf');
+    expect(built.args).toContain('--n-cpu-ffn');
+    expect(built.args).toContain('8');
+    expect(built.args).toContain('--main-gpu');
+    expect(built.args).toContain('1');
+    expect(built.args).toContain('--fit');
+    expect(built.args).toContain('on');
+    expect(built.args).toContain('--fit-target');
+    expect(built.args).toContain('512');
+    expect(built.args).toContain('--fit-ctx');
+    expect(built.args).toContain('16384');
+    expect(built.args).toContain('--load-mode');
+    expect(built.args).toContain('mmap+mlock');
     expect(built.args).toContain('--model-draft');
     expect(built.args).toContain('/models/qwen3/Qwen3-14B/Qwen3-14B-mtp-Q8_0.gguf');
     expect(built.args).toContain('--spec-draft-n-max');

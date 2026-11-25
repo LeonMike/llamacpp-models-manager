@@ -110,8 +110,8 @@ export function splitCommandTokens(commandStr: string): string[] {
 
 /**
  * Formats a single key-value option from the preset into CLI arguments for `llama cli`.
- * - Boolean `true` for valueless flags (`jinja`, `no-mmap`, `mlock`) emits `--<key>`.
- * - Boolean `false` for valueless flags is omitted (unless it's `flash-attn`, which accepts `on`/`off` or `true`/`false`).
+ * - Boolean `true` for valueless flags (`jinja`) emits `--<key>`.
+ * - Boolean `false` for valueless flags is omitted (unless it's `flash-attn` or `fit`, which accept `on`/`off`).
  * - Other scalars emit `["--<key>", "<value>"]`.
  */
 function formatCliFlag(key: string, val: string | number | boolean): string[] {
@@ -122,14 +122,15 @@ function formatCliFlag(key: string, val: string | number | boolean): string[] {
   }
 
   // Straight-forward / valueless toggle flag: pass `--<key>` (or `-<key>` if 1 char) without any value
-  if (isValuelessFlag(val) && normalizedKey !== 'flash-attn') {
+  const onOffFlag = normalizedKey === 'flash-attn' || normalizedKey === 'fit';
+  if (isValuelessFlag(val) && !onOffFlag) {
     const prefix = normalizedKey.length === 1 ? '-' : '--';
     return [`${prefix}${normalizedKey}`];
   }
 
   if (typeof val === 'boolean') {
-    if (normalizedKey === 'flash-attn') {
-      return ['--flash-attn', val ? 'on' : 'off'];
+    if (onOffFlag) {
+      return [`--${normalizedKey}`, val ? 'on' : 'off'];
     }
     if (val === true) {
       return [`--${normalizedKey}`];
@@ -140,14 +141,14 @@ function formatCliFlag(key: string, val: string | number | boolean): string[] {
   const strVal = String(val).trim();
   if (strVal === '') return [];
 
-  if (strVal.toLowerCase() === 'true' && ['jinja', 'no-mmap', 'mlock'].includes(normalizedKey)) {
+  if (strVal.toLowerCase() === 'true' && normalizedKey === 'jinja') {
     return [`--${normalizedKey}`];
   }
-  if (strVal.toLowerCase() === 'false' && ['jinja', 'no-mmap', 'mlock'].includes(normalizedKey)) {
+  if (strVal.toLowerCase() === 'false' && normalizedKey === 'jinja') {
     return [];
   }
-  if (normalizedKey === 'flash-attn' && (strVal.toLowerCase() === 'true' || strVal.toLowerCase() === 'false')) {
-    return ['--flash-attn', strVal.toLowerCase() === 'true' ? 'on' : 'off'];
+  if (onOffFlag && (strVal.toLowerCase() === 'true' || strVal.toLowerCase() === 'false')) {
+    return [`--${normalizedKey}`, strVal.toLowerCase() === 'true' ? 'on' : 'off'];
   }
 
   return [`--${normalizedKey}`, strVal];

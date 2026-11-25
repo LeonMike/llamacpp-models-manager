@@ -297,7 +297,7 @@ export const KeyValueEditor: React.FC<KeyValueEditorProps> = ({
               wrap="truncate-end"
             >
               {flagKind === 'toggle-only' ? '❯ ' : '  '}
-              [2] Toggle / Switch Flag without value (passed straight-forward, e.g. --no-webui, --no-cnv, --mlock)
+              [2] Toggle / Switch Flag without value (passed straight-forward, e.g. --no-webui, --no-cnv, --no-warmup)
             </Text>
           </Box>
         </Box>
