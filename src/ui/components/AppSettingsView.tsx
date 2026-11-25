@@ -38,6 +38,7 @@ interface SettingField {
   min?: number;
   max?: number;
   isVisibilityCycle?: boolean;
+  isBoolean?: boolean;
   isPath?: boolean;
   pathMode?: 'single-path' | 'command';
 }
@@ -49,6 +50,13 @@ const SETTING_FIELDS: SettingField[] = [
     label: 'Model Details Visibility',
     description: 'Press [Enter/e/Space] to rotate: Names only → Names + configs → Names + configs + performance',
     isVisibilityCycle: true,
+  },
+  {
+    id: 'confirmBeforeDelete',
+    key: 'confirmBeforeDelete',
+    label: 'Confirm Before Deleting Models',
+    description: 'Press [Enter/e/Space] to toggle confirmation prompt before deleting models in Scan & Organize (default: true)',
+    isBoolean: true,
   },
   {
     id: 'hotkey.cycleDetailMode',
@@ -186,6 +194,10 @@ export const AppSettingsView: React.FC<AppSettingsViewProps> = ({
     if (field.isVisibilityCycle) {
       return `${VISIBILITY_LABELS[currentVisibility]} (${currentVisibility})`;
     }
+    if (field.isBoolean && field.key) {
+      const val = settings[field.key] !== false;
+      return val ? 'Enabled (true)' : 'Disabled (false)';
+    }
     if (field.hotkeyKey) {
       return resolvedHotkeys[field.hotkeyKey];
     }
@@ -246,6 +258,15 @@ export const AppSettingsView: React.FC<AppSettingsViewProps> = ({
             ...settings,
             hotkeys: { ...resolvedHotkeys },
             modelDetailVisibility: cycleModelDetailVisibility(currentVisibility),
+          });
+          return;
+        }
+        if (field.isBoolean && field.key) {
+          const curVal = settings[field.key] !== false;
+          onChange({
+            ...settings,
+            hotkeys: { ...resolvedHotkeys },
+            [field.key]: !curVal,
           });
           return;
         }

@@ -69,6 +69,7 @@ export const DEFAULT_APP_TEST_SETTINGS: AppTestSettings = {
   maxPredictTokens: 64,
   timeoutSeconds: 120,
   modelDetailVisibility: 'full',
+  confirmBeforeDelete: true,
   hotkeys: { ...DEFAULT_MODEL_LIST_HOTKEYS },
 };
 
@@ -976,6 +977,10 @@ export async function loadAppTestSettings(presetPath: string): Promise<AppTestSe
         MODEL_DETAIL_VISIBILITY_MODES.includes(parsed.modelDetailVisibility)
           ? parsed.modelDetailVisibility
           : DEFAULT_APP_TEST_SETTINGS.modelDetailVisibility,
+      confirmBeforeDelete:
+        typeof parsed.confirmBeforeDelete === 'boolean'
+          ? parsed.confirmBeforeDelete
+          : DEFAULT_APP_TEST_SETTINGS.confirmBeforeDelete,
       hotkeys: resolveModelListHotkeys(parsed.hotkeys),
     };
   } catch {

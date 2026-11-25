@@ -169,6 +169,34 @@ export async function scanModelsDirectory(rootDir: string): Promise<ScanResult> 
       }
       usedVariantIds.add(uniqueId.toLowerCase());
 
+      // Detect missing shards in multi-part models
+      const expectedTotal = primaryFile.shard?.total ?? 1;
+      const faultMessages: string[] = [];
+      if (expectedTotal > 1 && qFiles.length < expectedTotal) {
+        const presentIndices = new Set(qFiles.map((f) => f.shard?.index ?? 1));
+        const missing: number[] = [];
+        for (let i = 1; i <= expectedTotal; i++) {
+          if (!presentIndices.has(i)) {
+            missing.push(i);
+          }
+        }
+        const missingMsg = `Incomplete sharded model (${qFiles.length}/${expectedTotal} shards, missing shard ${missing.join(', ')}) — re-download or delete`;
+        faultMessages.push(missingMsg);
+        for (const qf of qFiles) {
+          if (!qf.isFaulty) {
+            qf.isFaulty = true;
+            qf.faultReason = 'missing-shards';
+            qf.faultMessage = missingMsg;
+          }
+        }
+      }
+
+      for (const qf of qFiles) {
+        if (qf.isFaulty && qf.faultMessage && !faultMessages.includes(qf.faultMessage)) {
+          faultMessages.push(`${qf.fileName}: ${qf.faultMessage}`);
+        }
+      }
+
       variants.push({
         id: uniqueId,
         family,
@@ -176,6 +204,8 @@ export async function scanModelsDirectory(rootDir: string): Promise<ScanResult> 
         quantization,
         primaryFile,
         allShardFiles: qFiles,
+        isFaulty: faultMessages.length > 0,
+        faultMessages,
       });
     }
 
@@ -226,11 +256,31 @@ export async function scanModelsDirectory(rootDir: string): Promise<ScanResult> 
     }
   }
 
+  for (const group of groups) {
+    let faultyCount = 0;
+    for (const v of group.variants) {
+      for (const sf of v.allShardFiles) {
+        if (sf.isFaulty) faultyCount++;
+      }
+    }
+    for (const mm of group.mmprojFiles) {
+      if (mm.isFaulty) faultyCount++;
+    }
+    for (const mtp of group.mtpFiles) {
+      if (mtp.isFaulty) faultyCount++;
+    }
+    group.faultyFileCount = faultyCount;
+    group.hasFaultyFiles = faultyCount > 0;
+  }
+
+  const faultyFiles = files.filter((f) => Boolean(f.isFaulty));
+
   return {
     rootDir: resolvedRoot,
     files,
     groups,
     orphanAuxFiles,
+    faultyFiles,
   };
 }
 

@@ -123,11 +123,13 @@ describe('model-tester (llama cli configuration test runner)', () => {
       const defaults = await loadAppTestSettings(presetPath);
       expect(defaults.serveHost).toBe('0.0.0.0');
       expect(defaults.servePort).toBe(8080);
+      expect(defaults.confirmBeforeDelete).toBe(true);
 
       await saveAppTestSettings(presetPath, {
         testCommand: 'llama-cli -p "{PROMPT}"',
         serveHost: '127.0.0.1',
         servePort: 9090,
+        confirmBeforeDelete: false,
         defaultPrompt: 'Explain quantum entanglement in one sentence.',
         maxPredictTokens: 48,
         timeoutSeconds: 60,
@@ -137,6 +139,7 @@ describe('model-tester (llama cli configuration test runner)', () => {
       expect(loaded.testCommand).toBe('llama-cli -p "{PROMPT}"');
       expect(loaded.serveHost).toBe('127.0.0.1');
       expect(loaded.servePort).toBe(9090);
+      expect(loaded.confirmBeforeDelete).toBe(false);
       expect(loaded.defaultPrompt).toBe('Explain quantum entanglement in one sentence.');
       expect(loaded.maxPredictTokens).toBe(48);
       expect(loaded.timeoutSeconds).toBe(60);

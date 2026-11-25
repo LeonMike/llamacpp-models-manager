@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {
+  GgufFaultReason,
   GgufHeaderMetadata,
   GgufModelRole,
   ScannedGgufFile,
@@ -622,6 +623,28 @@ export async function inspectGgufFile(filePath: string): Promise<ScannedGgufFile
   const modelName = deriveCleanModelName(fileName, role, quantization, metadata);
   const isMoe = role === 'model' ? detectMoeModel(fileName, metadata) : false;
 
+  let isFaulty = false;
+  let faultReason: GgufFaultReason | undefined;
+  let faultMessage: string | undefined;
+
+  if (stat.size === 0) {
+    isFaulty = true;
+    faultReason = 'empty-file';
+    faultMessage = 'Empty file (0 bytes) — corrupted or failed download (re-download or delete)';
+  } else if (stat.size < 24) {
+    isFaulty = true;
+    faultReason = 'truncated-header';
+    faultMessage = `Truncated file (${stat.size} bytes < 24-byte GGUF header) — re-download or delete`;
+  } else if (!headerParsed) {
+    isFaulty = true;
+    faultReason = 'invalid-header';
+    faultMessage = 'Invalid or corrupted GGUF header — re-download or delete';
+  } else if (effectiveMetadata.tensorCount !== undefined && effectiveMetadata.tensorCount === 0n) {
+    isFaulty = true;
+    faultReason = 'zero-tensors';
+    faultMessage = 'GGUF header reports 0 tensors (empty weights) — re-download or delete';
+  }
+
   return {
     filePath: resolvedPath,
     fileName,
@@ -634,6 +657,9 @@ export async function inspectGgufFile(filePath: string): Promise<ScannedGgufFile
     shard,
     headerParsed,
     metadata: effectiveMetadata,
+    isFaulty,
+    faultReason,
+    faultMessage,
   };
 }
 

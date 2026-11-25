@@ -22,6 +22,13 @@ export interface GgufHeaderMetadata {
   rawKv: Record<string, string | number | boolean | bigint>;
 }
 
+export type GgufFaultReason =
+  | 'empty-file'
+  | 'truncated-header'
+  | 'invalid-header'
+  | 'zero-tensors'
+  | 'missing-shards';
+
 export interface ScannedGgufFile {
   filePath: string;
   fileName: string;
@@ -34,6 +41,9 @@ export interface ScannedGgufFile {
   shard?: ShardInfo;
   headerParsed: boolean;
   metadata: GgufHeaderMetadata;
+  isFaulty?: boolean;
+  faultReason?: GgufFaultReason;
+  faultMessage?: string;
 }
 
 export interface QuantizedModelVariant {
@@ -43,6 +53,8 @@ export interface QuantizedModelVariant {
   quantization: string;
   primaryFile: ScannedGgufFile; // Shard 1 (or the single file) used as `model = ...`
   allShardFiles: ScannedGgufFile[]; // All shards belonging to this quantization variant
+  isFaulty?: boolean;
+  faultMessages?: string[];
 }
 
 export interface ModelGroup {
@@ -51,6 +63,8 @@ export interface ModelGroup {
   variants: QuantizedModelVariant[];
   mmprojFiles: ScannedGgufFile[]; // Paired multimodal projector files (shared at modelName level)
   mtpFiles: ScannedGgufFile[];    // Paired draft / MTP files (shared at modelName level)
+  hasFaultyFiles?: boolean;
+  faultyFileCount?: number;
 }
 
 export interface ScanResult {
@@ -58,6 +72,7 @@ export interface ScanResult {
   files: ScannedGgufFile[];
   groups: ModelGroup[];
   orphanAuxFiles: ScannedGgufFile[]; // mmproj or mtp files that couldn't be confidently paired
+  faultyFiles?: ScannedGgufFile[];   // Corrupted, empty (0-byte), truncated, or incomplete GGUF files
 }
 
 export type MoveActionStatus = 'pending' | 'already-organized' | 'conflict' | 'moved' | 'error';
@@ -85,6 +100,43 @@ export interface OrganizationResult {
   skippedCount: number;
   removedDirsCount: number;
   errors: Array<{ operation: FileMoveOperation; error: string }>;
+  cancelled?: boolean;
+}
+
+export interface ModelDeletionResult {
+  deletedCount: number;
+  removedDirsCount: number;
+  errors: Array<{ filePath: string; error: string }>;
+}
+
+export type OrganizationProcessStatus =
+  | 'idle'
+  | 'running'
+  | 'paused'
+  | 'cleaning-dirs'
+  | 'completed'
+  | 'cancelled';
+
+export interface OrganizationProgressState {
+  status: OrganizationProcessStatus;
+  completedFiles: number;
+  totalFiles: number;
+  movedCount: number;
+  skippedCount: number;
+  removedDirsCount: number;
+  errorCount: number;
+  currentFile?: string;
+  currentDest?: string;
+}
+
+export interface OrganizationExecutionController {
+  readonly isPaused: boolean;
+  readonly isCancelled: boolean;
+  pause: () => void;
+  resume: () => void;
+  togglePause: () => void;
+  cancel: () => void;
+  waitIfPaused: () => Promise<void>;
 }
 
 /**
@@ -292,6 +344,10 @@ export interface AppTestSettings {
    * Visibility mode for model header details in Models Config view.
    */
   modelDetailVisibility?: ModelDetailVisibilityMode;
+  /**
+   * Whether to prompt for confirmation before deleting model files in Scan & Organize (default: `true`).
+   */
+  confirmBeforeDelete?: boolean;
   /**
    * Configurable hotkeys for the Models Config view.
    */

@@ -5,6 +5,12 @@ import {
   wrapTextToLines,
 } from '../src/ui/hooks/useTerminalSize.js';
 import { computeTextInputViewport } from '../src/ui/components/BottomTextEditorBar.js';
+import {
+  buildDeleteTargetForGroupRow,
+  buildGroupNavRows,
+  getGroupKey,
+} from '../src/ui/components/ScanOrganizeView.js';
+import type { ModelGroup, ScannedGgufFile } from '../src/types/index.js';
 
 describe('UI viewport & vertical scrolling helpers', () => {
   it('returns the full range when totalItems fits within maxVisibleItems', () => {
@@ -85,5 +91,150 @@ describe('UI viewport & vertical scrolling helpers', () => {
     expect(lines.every((l) => l.length <= 50)).toBe(true);
     expect(lines.join(' ').replace(/\s+/g, ' ')).toContain('--n-cpu-moe 8');
     expect(lines.join(' ').replace(/\s+/g, ' ')).toContain('--single-turn');
+  });
+});
+
+function makeScannedFile(
+  filePath: string,
+  role: 'model' | 'mmproj' | 'mtp',
+  family: string,
+  modelName: string,
+  quantization: string
+): ScannedGgufFile {
+  const fileName = filePath.split('/').pop() ?? filePath;
+  return {
+    filePath,
+    fileName,
+    fileSize: 1024,
+    role,
+    family,
+    modelName,
+    quantization,
+    headerParsed: true,
+    metadata: { rawKv: {} },
+  };
+}
+
+describe('ScanOrganizeView collapsible group navigation & per-item deletion', () => {
+  const shard1 = makeScannedFile(
+    '/models/qwen2/Qwen2.5-VL-7B/Q4_K_M/qwen-q4-00001-of-00002.gguf',
+    'model',
+    'qwen2',
+    'Qwen2.5-VL-7B',
+    'Q4_K_M'
+  );
+  const shard2 = makeScannedFile(
+    '/models/qwen2/Qwen2.5-VL-7B/Q4_K_M/qwen-q4-00002-of-00002.gguf',
+    'model',
+    'qwen2',
+    'Qwen2.5-VL-7B',
+    'Q4_K_M'
+  );
+  const q8File = makeScannedFile(
+    '/models/qwen2/Qwen2.5-VL-7B/Q8_0/qwen-q8.gguf',
+    'model',
+    'qwen2',
+    'Qwen2.5-VL-7B',
+    'Q8_0'
+  );
+  const mmprojFile = makeScannedFile(
+    '/models/qwen2/Qwen2.5-VL-7B/mmproj-qwen-f16.gguf',
+    'mmproj',
+    'qwen2',
+    'Qwen2.5-VL-7B',
+    'F16'
+  );
+  const mtpFile = makeScannedFile(
+    '/models/qwen2/Qwen2.5-VL-7B/mtp-qwen.gguf',
+    'mtp',
+    'qwen2',
+    'Qwen2.5-VL-7B',
+    'Q8_0'
+  );
+
+  const sampleGroups: ModelGroup[] = [
+    {
+      family: 'qwen2',
+      modelName: 'Qwen2.5-VL-7B',
+      variants: [
+        {
+          id: 'Qwen2.5-VL-7B-Q4_K_M',
+          family: 'qwen2',
+          modelName: 'Qwen2.5-VL-7B',
+          quantization: 'Q4_K_M',
+          primaryFile: shard1,
+          allShardFiles: [shard1, shard2],
+        },
+        {
+          id: 'Qwen2.5-VL-7B-Q8_0',
+          family: 'qwen2',
+          modelName: 'Qwen2.5-VL-7B',
+          quantization: 'Q8_0',
+          primaryFile: q8File,
+          allShardFiles: [q8File],
+        },
+      ],
+      mmprojFiles: [mmprojFile],
+      mtpFiles: [mtpFile],
+    },
+  ];
+
+  it('keeps all families collapsed by default when expandedGroupKeys is empty', () => {
+    const rows = buildGroupNavRows(sampleGroups, new Set());
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.type).toBe('group-header');
+    if (rows[0]!.type === 'group-header') {
+      expect(rows[0]!.isExpanded).toBe(false);
+      expect(rows[0]!.childCount).toBe(4);
+    }
+  });
+
+  it('expands a family into navigable variant, mmproj, and mtp rows when its key is in expandedGroupKeys', () => {
+    const key = getGroupKey(sampleGroups[0]!);
+    const rows = buildGroupNavRows(sampleGroups, new Set([key]));
+    expect(rows.map((r) => r.type)).toEqual([
+      'group-header',
+      'variant',
+      'variant',
+      'mmproj',
+      'mtp',
+    ]);
+    if (rows[0]!.type === 'group-header') {
+      expect(rows[0]!.isExpanded).toBe(true);
+    }
+  });
+
+  it('builds targeted delete payloads for individual variants (including shards), mmproj, mtp, or entire group', () => {
+    const key = getGroupKey(sampleGroups[0]!);
+    const rows = buildGroupNavRows(sampleGroups, new Set([key]));
+
+    // 1. Group header deletes all files in the group
+    const groupTarget = buildDeleteTargetForGroupRow(rows[0]!);
+    expect(groupTarget?.filePaths).toEqual([
+      shard1.filePath,
+      shard2.filePath,
+      q8File.filePath,
+      mmprojFile.filePath,
+      mtpFile.filePath,
+    ]);
+
+    // 2. Multi-shard variant deletes only its shards
+    const q4Target = buildDeleteTargetForGroupRow(rows[1]!);
+    expect(q4Target?.filePaths).toEqual([shard1.filePath, shard2.filePath]);
+    expect(q4Target?.label).toContain('Q4_K_M');
+    expect(q4Target?.label).toContain('2 shards');
+
+    // 3. Single-file variant deletes only that model file
+    const q8Target = buildDeleteTargetForGroupRow(rows[2]!);
+    expect(q8Target?.filePaths).toEqual([q8File.filePath]);
+    expect(q8Target?.label).toContain('Q8_0');
+
+    // 4. mmproj row deletes only the mmproj file
+    const mmprojTarget = buildDeleteTargetForGroupRow(rows[3]!);
+    expect(mmprojTarget?.filePaths).toEqual([mmprojFile.filePath]);
+
+    // 5. mtp row deletes only the mtp file
+    const mtpTarget = buildDeleteTargetForGroupRow(rows[4]!);
+    expect(mtpTarget?.filePaths).toEqual([mtpFile.filePath]);
   });
 });

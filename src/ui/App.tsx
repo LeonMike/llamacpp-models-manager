@@ -1,17 +1,26 @@
+import * as path from 'node:path';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Box, Text, useApp, useInput } from 'ink';
 import {
   AppTestSettings,
   CommonPresetConfig,
+  ModelDeletionResult,
   ModelPresetSection,
+  OrganizationExecutionController,
   OrganizationPlan,
+  OrganizationProgressState,
   OrganizationResult,
   PresetConfigDocument,
   ScanResult,
   SectionTestStatus,
 } from '../types/index.js';
 import { scanModelsDirectory } from '../core/scanner.js';
-import { createOrganizationPlan, executeOrganizationPlan } from '../core/organizer.js';
+import {
+  createOrganizationController,
+  createOrganizationPlan,
+  deleteModelFiles,
+  executeOrganizationPlan,
+} from '../core/organizer.js';
 import {
   ALL_CONFIGS_AVAILABLE_FILENAME,
   computeInitialDisabledSectionIds,
@@ -20,6 +29,7 @@ import {
   loadPresetFile,
   mergePresetWithAllConfigs,
   renameModelSectionInDocument,
+  sanitizeDraftOptions,
   saveAllConfigsAvailableFile,
   savePresetFile,
   syncPresetWithScan,
@@ -37,6 +47,10 @@ import { CommonConfigView } from './components/CommonConfigView.js';
 import { ModelListView } from './components/ModelListView.js';
 import { AppSettingsView } from './components/AppSettingsView.js';
 import { ServerView } from './components/ServerView.js';
+import {
+  ORGANIZE_PROGRESS_BAR_HEIGHT,
+  OrganizeProgressBar,
+} from './components/OrganizeProgressBar.js';
 import {
   appendBoundedLogLines,
   DEFAULT_MAX_SERVER_LOG_LINES,
@@ -74,6 +88,19 @@ export const App: React.FC<AppProps> = ({
   const [isEditingText, setIsEditingText] = useState(false);
   const [isInSubScreen, setIsInSubScreen] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>('Scanning models directory...');
+
+  // Background file-by-file organization progress & pause/cancel controller
+  const [organizeProgress, setOrganizeProgress] = useState<OrganizationProgressState | null>(null);
+  const [lastOrganizeResult, setLastOrganizeResult] = useState<OrganizationResult | null>(null);
+  const organizeControllerRef = useRef<OrganizationExecutionController | null>(null);
+  const presetDocRef = useRef<PresetConfigDocument>(presetDoc);
+  presetDocRef.current = presetDoc;
+
+  const isOrganizing =
+    organizeProgress !== null &&
+    (organizeProgress.status === 'running' ||
+      organizeProgress.status === 'paused' ||
+      organizeProgress.status === 'cleaning-dirs');
 
   // Background llama serve state (persists across tab switches during this session)
   const [serverState, setServerState] = useState<ServerStateSnapshot>({ status: 'stopped' });
@@ -262,31 +289,121 @@ export const App: React.FC<AppProps> = ({
     }
   }, [modelsDir, presetPath, presetDoc, testSettings]);
 
-  const handleExecuteOrganize = useCallback(async (): Promise<OrganizationResult> => {
-    if (!plan) {
-      return { movedCount: 0, skippedCount: 0, removedDirsCount: 0, errors: [] };
+  const handleStartOrganize = useCallback(() => {
+    if (!plan || organizeControllerRef.current) {
+      return;
     }
-    setIsBusy(true);
-    setStatusMessage('Organizing GGUF files in-place...');
-    try {
-      const result = await executeOrganizationPlan(plan);
-      // Rescan after moving so all file paths reflect the new organized tree
+    const ctrl = createOrganizationController();
+    organizeControllerRef.current = ctrl;
+    setLastOrganizeResult(null);
+    setStatusMessage(
+      'Organizing GGUF files in-place... ([p] Pause/Continue │ [c] Cancel)'
+    );
+
+    void executeOrganizationPlan(plan, {
+      controller: ctrl,
+      interFileDelayMs: 25,
+      onProgress: (prog) => {
+        setOrganizeProgress({ ...prog });
+      },
+    })
+      .then(async (result) => {
+        organizeControllerRef.current = null;
+        setOrganizeProgress(null);
+        setLastOrganizeResult(result);
+
+        const rescanned = await scanModelsDirectory(modelsDir);
+        const newPlan = await createOrganizationPlan(rescanned);
+        const synced = syncPresetWithScan(rescanned, presetDocRef.current, {
+          useOrganizedPaths: false,
+        });
+
+        setScanResult(rescanned);
+        setPlan(newPlan);
+        setPresetDoc(synced);
+        if (result.movedCount > 0) {
+          setHasUnsavedChanges(true);
+        }
+        setStatusMessage(
+          result.cancelled
+            ? `Organization cancelled after moving ${result.movedCount} file(s).`
+            : `Organized ${result.movedCount} file(s). Press Ctrl+S to save updated paths to ${presetPath}.`
+        );
+      })
+      .catch((err) => {
+        organizeControllerRef.current = null;
+        setOrganizeProgress(null);
+        const msg = err instanceof Error ? err.message : String(err);
+        setStatusMessage(`Organization error: ${msg}`);
+      });
+  }, [plan, modelsDir, presetPath]);
+
+  const handleDeleteModelFiles = useCallback(
+    async (filePaths: string[], label: string): Promise<ModelDeletionResult> => {
+      const deletedSet = new Set(filePaths.map((p) => path.resolve(p)));
+      const res = await deleteModelFiles(modelsDir, filePaths);
+
+      // Clean up any preset sections referencing deleted model/mmproj/model-draft files
+      const currentDoc = presetDocRef.current;
+      const nextModels: Record<string, ModelPresetSection> = {};
+      const removedSectionIds: string[] = [];
+
+      for (const [secId, sec] of Object.entries(currentDoc.models)) {
+        if (sec.model && deletedSet.has(path.resolve(sec.model))) {
+          removedSectionIds.push(secId);
+          continue;
+        }
+        const copy: ModelPresetSection = { ...sec, custom: { ...sec.custom } };
+        if (copy.mmproj && deletedSet.has(path.resolve(copy.mmproj))) {
+          delete copy.mmproj;
+        }
+        if (copy['model-draft'] && deletedSet.has(path.resolve(copy['model-draft']))) {
+          delete copy['model-draft'];
+          sanitizeDraftOptions(copy);
+        }
+        nextModels[secId] = copy;
+      }
+
+      const nextDisabled = currentDoc.disabledSectionIds
+        ? currentDoc.disabledSectionIds.filter((id) => !removedSectionIds.includes(id))
+        : undefined;
+
+      const cleanedDoc: PresetConfigDocument = {
+        ...currentDoc,
+        models: nextModels,
+        disabledSectionIds: nextDisabled,
+      };
+
+      if (removedSectionIds.length > 0) {
+        setTestStatuses((prev) => {
+          const next = { ...prev };
+          for (const id of removedSectionIds) {
+            delete next[id];
+          }
+          void saveSectionTestStatuses(presetPath, next);
+          return next;
+        });
+      }
+
       const rescanned = await scanModelsDirectory(modelsDir);
       const newPlan = await createOrganizationPlan(rescanned);
-      const synced = syncPresetWithScan(rescanned, presetDoc, { useOrganizedPaths: false });
+      const synced = syncPresetWithScan(rescanned, cleanedDoc, {
+        useOrganizedPaths: false,
+      });
 
       setScanResult(rescanned);
       setPlan(newPlan);
       setPresetDoc(synced);
-      setHasUnsavedChanges(true);
+      if (res.deletedCount > 0) {
+        setHasUnsavedChanges(true);
+      }
       setStatusMessage(
-        `Organized ${result.movedCount} file(s). Press Ctrl+S to save updated paths to ${presetPath}.`
+        `Deleted ${label}: ${res.deletedCount} file(s) removed (${res.removedDirsCount} empty folder(s) cleaned).`
       );
-      return result;
-    } finally {
-      setIsBusy(false);
-    }
-  }, [plan, modelsDir, presetDoc, presetPath]);
+      return res;
+    },
+    [modelsDir, presetPath]
+  );
 
   useInput((input, key) => {
     // Allow Ctrl+S from anywhere to save the preset file and app settings
@@ -295,8 +412,31 @@ export const App: React.FC<AppProps> = ({
       return;
     }
 
+    // When a text input is active, it grabs the keyboard so organizing cannot be paused/cancelled by accident
     if (isEditingText) {
       return;
+    }
+
+    // Note: key.escape NEVER stops or affects the organization process
+    if (isOrganizing && organizeControllerRef.current && !key.ctrl && !key.meta) {
+      if (input === 'p' || input === 'P') {
+        organizeControllerRef.current.togglePause();
+        const nowPaused = organizeControllerRef.current.isPaused;
+        setOrganizeProgress((prev) =>
+          prev ? { ...prev, status: nowPaused ? 'paused' : 'running' } : prev
+        );
+        setStatusMessage(
+          nowPaused
+            ? 'Organization paused between files. Press [p] to continue or [c] to cancel.'
+            : 'Resumed organizing GGUF files...'
+        );
+        return;
+      }
+      if (input === 'c' || input === 'C') {
+        organizeControllerRef.current.cancel();
+        setStatusMessage('Cancelling organization after current file completes...');
+        return;
+      }
     }
 
     // Only exit the application on 'q' when at the top-level menu (not inside a sub-screen)
@@ -475,6 +615,11 @@ export const App: React.FC<AppProps> = ({
   // Reserve 1 row safety margin at bottom so terminal doesn't auto-scroll the fixed top Header off-screen
   const viewportRows = Math.max(12, rows - 1);
   const contentHeight = Math.max(6, viewportRows - HEADER_HEIGHT);
+  const showExternalBottomProgressBar =
+    isOrganizing && activeTab !== 'scan-organize' && organizeProgress !== null;
+  const activeViewHeight = showExternalBottomProgressBar
+    ? Math.max(6, contentHeight - ORGANIZE_PROGRESS_BAR_HEIGHT)
+    : contentHeight;
 
   const disabledIds = presetDoc.disabledSectionIds ?? [];
   const totalModelCount = Object.keys(presetDoc.models).length;
@@ -507,83 +652,107 @@ export const App: React.FC<AppProps> = ({
           </Text>
         </Box>
       ) : (
-        <Box width={columns} height={contentHeight} overflowY="hidden" overflowX="hidden">
-          {activeTab === 'scan-organize' && (
-            <ScanOrganizeView
-              scanResult={scanResult}
-              plan={plan}
-              isBusy={isBusy}
-              onRescan={() => refreshScanAndPreset(presetDoc)}
-              onExecuteOrganize={handleExecuteOrganize}
-              onSubScreenChange={setIsInSubScreen}
-              contentHeight={contentHeight}
-              columns={columns}
-            />
-          )}
+        <Box
+          flexDirection="column"
+          width={columns}
+          height={contentHeight}
+          overflowY="hidden"
+          overflowX="hidden"
+        >
+          <Box
+            width={columns}
+            height={activeViewHeight}
+            overflowY="hidden"
+            overflowX="hidden"
+          >
+            {activeTab === 'scan-organize' && (
+              <ScanOrganizeView
+                scanResult={scanResult}
+                plan={plan}
+                isBusy={isBusy}
+                confirmBeforeDelete={testSettings.confirmBeforeDelete ?? true}
+                organizeProgress={organizeProgress}
+                lastResult={lastOrganizeResult}
+                onClearLastResult={() => setLastOrganizeResult(null)}
+                onRescan={() => refreshScanAndPreset(presetDoc)}
+                onStartOrganize={handleStartOrganize}
+                onDeleteModelFiles={handleDeleteModelFiles}
+                onSubScreenChange={setIsInSubScreen}
+                contentHeight={activeViewHeight}
+                columns={columns}
+              />
+            )}
 
-          {activeTab === 'common-config' && (
-            <CommonConfigView
-              common={presetDoc.common}
-              onChange={handleUpdateCommon}
-              onEditingTextChange={setIsEditingText}
-              onSubScreenChange={setIsInSubScreen}
-              contentHeight={contentHeight}
-              columns={columns}
-            />
-          )}
+            {activeTab === 'common-config' && (
+              <CommonConfigView
+                common={presetDoc.common}
+                onChange={handleUpdateCommon}
+                onEditingTextChange={setIsEditingText}
+                onSubScreenChange={setIsInSubScreen}
+                contentHeight={activeViewHeight}
+                columns={columns}
+              />
+            )}
 
-          {activeTab === 'models-config' && (
-            <ModelListView
-              scanResult={scanResult}
-              common={presetDoc.common}
-              models={presetDoc.models}
-              disabledSectionIds={presetDoc.disabledSectionIds ?? []}
-              exportedSectionIds={exportedSectionIds}
-              testSettings={testSettings}
-              onUpdateTestSettings={handleUpdateTestSettings}
-              testStatuses={testStatuses}
-              onUpdateTestStatus={handleUpdateTestStatus}
-              onToggleSectionEnabled={handleToggleSectionEnabled}
-              onToggleModelEnabled={handleToggleModelEnabled}
-              onUpdateModel={handleUpdateModel}
-              onDeleteModel={handleDeleteModel}
-              onEditingTextChange={setIsEditingText}
-              onSubScreenChange={setIsInSubScreen}
-              contentHeight={contentHeight}
-              columns={columns}
-            />
-          )}
+            {activeTab === 'models-config' && (
+              <ModelListView
+                scanResult={scanResult}
+                common={presetDoc.common}
+                models={presetDoc.models}
+                disabledSectionIds={presetDoc.disabledSectionIds ?? []}
+                exportedSectionIds={exportedSectionIds}
+                testSettings={testSettings}
+                onUpdateTestSettings={handleUpdateTestSettings}
+                testStatuses={testStatuses}
+                onUpdateTestStatus={handleUpdateTestStatus}
+                onToggleSectionEnabled={handleToggleSectionEnabled}
+                onToggleModelEnabled={handleToggleModelEnabled}
+                onUpdateModel={handleUpdateModel}
+                onDeleteModel={handleDeleteModel}
+                onEditingTextChange={setIsEditingText}
+                onSubScreenChange={setIsInSubScreen}
+                contentHeight={activeViewHeight}
+                columns={columns}
+              />
+            )}
 
-          {activeTab === 'app-settings' && (
-            <AppSettingsView
-              settings={testSettings}
-              onChange={handleUpdateTestSettings}
-              onEditingTextChange={setIsEditingText}
-              contentHeight={contentHeight}
-              columns={columns}
-            />
-          )}
+            {activeTab === 'app-settings' && (
+              <AppSettingsView
+                settings={testSettings}
+                onChange={handleUpdateTestSettings}
+                onEditingTextChange={setIsEditingText}
+                contentHeight={activeViewHeight}
+                columns={columns}
+              />
+            )}
 
-          {activeTab === 'llama-serve' && (
-            <ServerView
-              presetPath={presetPath}
-              serveCommand={testSettings.serveCommand ?? 'llama serve'}
-              serveHost={testSettings.serveHost ?? DEFAULT_SERVE_HOST}
-              servePort={testSettings.servePort ?? DEFAULT_SERVE_PORT}
-              hasUnsavedChanges={hasUnsavedChanges}
-              serverState={serverState}
-              logLines={serverLogs}
-              verbosity={serverVerbosity}
-              onStart={handleStartServer}
-              onStop={() => void handleStopServer()}
-              onRestart={() => void handleRestartServer()}
-              onToggleVerbosity={() =>
-                setServerVerbosity((prev) => (prev === 'minimal' ? 'all' : 'minimal'))
-              }
-              onClearLogs={() => setServerLogs([])}
-              contentHeight={contentHeight}
-              columns={columns}
-            />
+            {activeTab === 'llama-serve' && (
+              <ServerView
+                presetPath={presetPath}
+                serveCommand={testSettings.serveCommand ?? 'llama serve'}
+                serveHost={testSettings.serveHost ?? DEFAULT_SERVE_HOST}
+                servePort={testSettings.servePort ?? DEFAULT_SERVE_PORT}
+                hasUnsavedChanges={hasUnsavedChanges}
+                serverState={serverState}
+                logLines={serverLogs}
+                verbosity={serverVerbosity}
+                onStart={handleStartServer}
+                onStop={() => void handleStopServer()}
+                onRestart={() => void handleRestartServer()}
+                onToggleVerbosity={() =>
+                  setServerVerbosity((prev) => (prev === 'minimal' ? 'all' : 'minimal'))
+                }
+                onClearLogs={() => setServerLogs([])}
+                contentHeight={activeViewHeight}
+                columns={columns}
+              />
+            )}
+          </Box>
+
+          {showExternalBottomProgressBar && organizeProgress && (
+            <Box paddingX={1} width={columns} flexShrink={0}>
+              <OrganizeProgressBar progress={organizeProgress} columns={columns} />
+            </Box>
           )}
         </Box>
       )}
