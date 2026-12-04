@@ -14,12 +14,13 @@ import {
   estimateKvCacheBytesPerToken,
   GGUF_FILE_TYPE_MAP,
 } from '../../core/gguf-parser.js';
-import { hasMmproj, hasModelDraft } from '../../core/preset-config.js';
+import { hasMmproj, hasModelDraft, isKeyDisabled } from '../../core/preset-config.js';
 import {
   computeScrollWindow,
   isNarrowTerminal,
   truncateMiddle,
 } from '../hooks/useTerminalSize.js';
+import { useIsHelpModalOpen } from './HotkeysHelpModal.js';
 
 export interface ModelInfoLine {
   kind: 'section' | 'kv' | 'note' | 'warn';
@@ -61,6 +62,7 @@ function resolveEffectiveNumber(
   common: CommonPresetConfig | undefined,
   key: keyof ModelPresetSection
 ): number | undefined {
+  if (section && isKeyDisabled(section, String(key))) return undefined;
   const secVal = section?.[key];
   const raw = secVal !== undefined && secVal !== ''
     ? secVal
@@ -75,6 +77,7 @@ function resolveEffectiveString(
   common: CommonPresetConfig | undefined,
   key: keyof ModelPresetSection
 ): string | undefined {
+  if (section && isKeyDisabled(section, String(key))) return undefined;
   const secVal = section?.[key];
   if (secVal !== undefined && secVal !== '') return String(secVal);
   const comVal = (common as unknown as Record<string, unknown> | undefined)?.[String(key)];
@@ -501,6 +504,7 @@ export const ModelInfoModal: React.FC<ModelInfoModalProps> = ({
   onClose,
 }) => {
   const [scrollIndex, setScrollIndex] = useState(0);
+  const isHelpOpen = useIsHelpModalOpen();
   const lines = useMemo(() => buildModelInfoLines(data), [data]);
 
   const modalWidth = Math.min(Math.max(46, columns - 6), 104);
@@ -528,7 +532,7 @@ export const ModelInfoModal: React.FC<ModelInfoModalProps> = ({
     } else if (input === 'G') {
       setScrollIndex(Math.max(0, lines.length - 1));
     }
-  });
+  }, { isActive: !isHelpOpen });
 
   const safeScrollIdx = Math.min(scrollIndex, Math.max(0, lines.length - 1));
   const win = computeScrollWindow(lines.length, safeScrollIdx, maxBodyRows);

@@ -17,6 +17,7 @@ import {
   ORGANIZE_PROGRESS_BAR_HEIGHT,
   OrganizeProgressBar,
 } from './OrganizeProgressBar.js';
+import { useIsHelpModalOpen } from './HotkeysHelpModal.js';
 
 export interface ScanOrganizeViewProps {
   scanResult: ScanResult;
@@ -290,6 +291,7 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
   };
 
   const safeSelectedIndex = Math.min(selectedIndex, Math.max(0, activeListLength - 1));
+  const isHelpOpen = useIsHelpModalOpen();
 
   useInput(
     (input, key) => {
@@ -473,7 +475,7 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
         }
       }
     },
-    { isActive: true }
+    { isActive: !isHelpOpen }
   );
 
   const innerWidth = Math.max(40, columns - 2);

@@ -9,10 +9,13 @@ import {
   BOTTOM_TEXT_EDITOR_HEIGHT,
   BottomTextEditorBar,
 } from './BottomTextEditorBar.js';
+import { useIsHelpModalOpen } from './HotkeysHelpModal.js';
 
 export interface KeyValueEditorProps {
   pairs: Record<string, string>;
   inheritedPairs?: Record<string, string>;
+  disabledKeys?: string[];
+  onToggleDisableKey?: (key: string) => void;
   onChange: (updated: Record<string, string>) => void;
   isFocused: boolean;
   onFocusChange?: (editingText: boolean) => void;
@@ -33,17 +36,41 @@ type CustomFlagKind = 'with-value' | 'toggle-only';
 export const KeyValueEditor: React.FC<KeyValueEditorProps> = ({
   pairs,
   inheritedPairs = {},
+  disabledKeys = [],
+  onToggleDisableKey,
   onChange,
   isFocused,
   onFocusChange,
   maxRows = 15,
   maxCols = 100,
 }) => {
+  const disabledSet = new Set(disabledKeys.map((k) => k.trim().replace(/^--+/, '')));
+  const isFlagDisabled = (k: string) => disabledSet.has(k.trim().replace(/^--+/, ''));
+
   const entries = Object.entries(pairs);
   const inheritedOnlyEntries = Object.entries(inheritedPairs).filter(
     ([k]) => !(k in pairs)
   );
+
+  type CustomRow =
+    | { kind: 'own'; key: string; value: string }
+    | { kind: 'inherited'; key: string; value: string; disabled: boolean };
+
+  const allRows: CustomRow[] = [
+    ...entries.map(([key, value]): CustomRow => ({ kind: 'own', key, value })),
+    ...inheritedOnlyEntries.map(
+      ([key, value]): CustomRow => ({
+        kind: 'inherited',
+        key,
+        value,
+        disabled: isFlagDisabled(key),
+      })
+    ),
+  ];
+  const navigableCount = onToggleDisableKey ? allRows.length : entries.length;
+
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const isHelpOpen = useIsHelpModalOpen();
   const [mode, setMode] = useState<Mode>('list');
   const [flagKind, setFlagKind] = useState<CustomFlagKind>('with-value');
   const [draftKey, setDraftKey] = useState('');
@@ -87,53 +114,65 @@ export const KeyValueEditor: React.FC<KeyValueEditorProps> = ({
 
       if (mode !== 'list') return;
 
+      const safeIdx = Math.min(selectedIndex, Math.max(0, navigableCount - 1));
+      const activeRow = allRows[safeIdx];
+
       if (key.upArrow) {
         setSelectedIndex((prev) => Math.max(0, prev - 1));
       } else if (key.downArrow) {
-        setSelectedIndex((prev) => Math.min(Math.max(0, entries.length - 1), prev + 1));
+        setSelectedIndex((prev) => Math.min(Math.max(0, navigableCount - 1), prev + 1));
       } else if (input === 'a') {
         setDraftKey('');
         setDraftValue('');
         setFlagKind('with-value');
         setEditorMode('select-flag-type');
-      } else if (input === ' ' && entries.length > 0) {
+      } else if (input === ' ' && activeRow?.kind === 'own') {
         // Space toggles an existing custom flag between "Straight-forward Toggle Flag" and "Key = Value Flag"
-        const [k, v] = entries[selectedIndex] ?? ['', ''];
-        if (k) {
-          if (isValuelessFlag(v)) {
-            setDraftKey(k);
-            setDraftValue('');
-            setEditorMode('edit-value');
-          } else {
-            const next = { ...pairs, [k]: VALUELESS_FLAG_MARKER };
-            onChange(next);
-          }
+        const { key: k, value: v } = activeRow;
+        if (isValuelessFlag(v)) {
+          setDraftKey(k);
+          setDraftValue('');
+          setEditorMode('edit-value');
+        } else {
+          const next = { ...pairs, [k]: VALUELESS_FLAG_MARKER };
+          onChange(next);
         }
-      } else if ((key.return || input === 'e') && entries.length > 0) {
-        const [k, v] = entries[selectedIndex] ?? ['', ''];
-        if (k) {
+      } else if ((key.return || input === 'e') && activeRow) {
+        const { key: k, value: v } = activeRow;
+        if (activeRow.kind === 'inherited') {
           if (isValuelessFlag(v)) {
-            // For a valueless toggle flag, Enter edits its flag name
-            setOriginalKey(k);
-            setDraftKey(k);
-            setEditorMode('edit-key');
+            onChange({ ...pairs, [k]: VALUELESS_FLAG_MARKER });
           } else {
             setDraftKey(k);
             setDraftValue(v);
             setEditorMode('edit-value');
           }
+        } else if (isValuelessFlag(v)) {
+          // For a valueless toggle flag, Enter edits its flag name
+          setOriginalKey(k);
+          setDraftKey(k);
+          setEditorMode('edit-key');
+        } else {
+          setDraftKey(k);
+          setDraftValue(v);
+          setEditorMode('edit-value');
         }
-      } else if ((input === 'd' || key.delete) && entries.length > 0) {
-        const [k] = entries[selectedIndex] ?? [''];
-        if (k) {
+      } else if (input === 'x' && activeRow && onToggleDisableKey) {
+        // Toggle complete disable (skip even if defined in [*])
+        onToggleDisableKey(activeRow.key);
+      } else if ((input === 'd' || key.delete) && activeRow) {
+        if (activeRow.kind === 'inherited' && onToggleDisableKey) {
+          // On inherited [*] flag, [d] toggles Disable (Skip [*])
+          onToggleDisableKey(activeRow.key);
+        } else if (activeRow.kind === 'own') {
           const next = { ...pairs };
-          delete next[k];
+          delete next[activeRow.key];
           onChange(next);
-          setSelectedIndex((prev) => Math.max(0, Math.min(prev, Object.keys(next).length - 1)));
+          setSelectedIndex((prev) => Math.max(0, Math.min(prev, Math.max(0, navigableCount - 2))));
         }
       }
     },
-    { isActive: isFocused && (mode === 'list' || mode === 'select-flag-type') }
+    { isActive: isFocused && !isHelpOpen && (mode === 'list' || mode === 'select-flag-type') }
   );
 
   const bottomBarRows =
@@ -143,12 +182,13 @@ export const KeyValueEditor: React.FC<KeyValueEditorProps> = ({
       ? BOTTOM_TEXT_EDITOR_HEIGHT
       : 0;
   const listAvailableRows = Math.max(2, maxRows - 3 - bottomBarRows);
+  const safeSelectedIndex = Math.min(selectedIndex, Math.max(0, navigableCount - 1));
   const { startIndex, endIndex, hasMoreAbove, hasMoreBelow } = computeScrollWindow(
-    entries.length,
-    selectedIndex,
+    allRows.length,
+    safeSelectedIndex,
     listAvailableRows
   );
-  const visibleEntries = entries.slice(startIndex, endIndex);
+  const visibleRows = allRows.slice(startIndex, endIndex);
   const maxValWidth = Math.max(20, maxCols - 42);
 
   return (
@@ -164,10 +204,13 @@ export const KeyValueEditor: React.FC<KeyValueEditorProps> = ({
       <Box flexDirection="column" width={maxCols - 2} overflowX="hidden">
         <Box justifyContent="space-between" width={maxCols - 2}>
           <Text bold color="cyan" wrap="truncate-end">
-            Custom Flags ({entries.length})
+            Custom Flags ({entries.length}
+            {inheritedOnlyEntries.length > 0 ? ` + ${inheritedOnlyEntries.length} from [*]` : ''})
           </Text>
           <Text color="gray" wrap="truncate-end">
-            [a] Add Flag │ [Enter/e] Edit │ [Space] Switch Type (Value ↔ Toggle) │ [d] Delete
+            {onToggleDisableKey
+              ? '[a] Add │ [Enter/e] Edit │ [Space] Type │ [d] Del/Disable │ [x] Disable'
+              : '[a] Add Flag │ [Enter/e] Edit │ [Space] Switch Type (Value ↔ Toggle) │ [d] Delete'}
           </Text>
         </Box>
 
@@ -177,57 +220,78 @@ export const KeyValueEditor: React.FC<KeyValueEditorProps> = ({
           </Text>
         )}
 
-        {entries.length === 0 && inheritedOnlyEntries.length === 0 && mode === 'list' && (
+        {allRows.length === 0 && mode === 'list' && (
           <Text color="gray" italic wrap="truncate-end">
             No custom flags defined. Press &apos;a&apos; to add a key=value or toggle-only llama.cpp flag.
           </Text>
         )}
 
-        {visibleEntries.map(([k, v], localIdx) => {
+        {visibleRows.map((row, localIdx) => {
           const idx = startIndex + localIdx;
-          const isSelected = idx === selectedIndex && isFocused;
-          const isToggleOnly = isValuelessFlag(v);
-          const isEditingThis =
-            (mode === 'edit-value' && draftKey === k) ||
-            (mode === 'edit-key' && originalKey === k);
+          const isSelected = idx === safeSelectedIndex && isFocused && (row.kind === 'own' || Boolean(onToggleDisableKey));
+          const isToggleOnly = isValuelessFlag(row.value);
 
+          if (row.kind === 'own') {
+            const k = row.key;
+            const v = row.value;
+            const isEditingThis =
+              (mode === 'edit-value' && draftKey === k) ||
+              (mode === 'edit-key' && originalKey === k);
+
+            return (
+              <Box key={k} paddingX={1} width={maxCols - 2} overflowX="hidden">
+                <Text color={isSelected ? 'cyan' : 'white'} bold={isSelected} wrap="truncate-end">
+                  {isSelected ? '❯ ' : '  '}
+                  {k}
+                </Text>
+                {isEditingThis ? (
+                  <Text color="yellow" bold wrap="truncate-end">
+                    {' '}
+                    (editing in bottom bar…)
+                  </Text>
+                ) : isToggleOnly ? (
+                  <Text color="magenta" bold wrap="truncate-end">
+                    {' '}
+                    [Toggle Flag — passed straight-forward without value]
+                  </Text>
+                ) : (
+                  <>
+                    <Text color="gray"> = </Text>
+                    <Text color="green" wrap="truncate-end">
+                      {truncateMiddle(v, maxValWidth)}
+                    </Text>
+                  </>
+                )}
+              </Box>
+            );
+          }
+
+          // Inherited from [*] (may be actively inherited or explicitly disabled)
+          const k = row.key;
+          const v = row.value;
           return (
-            <Box key={k} paddingX={1} width={maxCols - 2} overflowX="hidden">
-              <Text color={isSelected ? 'cyan' : 'white'} bold={isSelected} wrap="truncate-end">
+            <Box key={`inherited-${k}`} paddingX={1} width={maxCols - 2} overflowX="hidden">
+              <Text
+                color={isSelected ? 'cyan' : row.disabled ? 'red' : 'gray'}
+                bold={isSelected}
+                italic={!row.disabled}
+                dimColor={row.disabled && !isSelected}
+                wrap="truncate-end"
+              >
                 {isSelected ? '❯ ' : '  '}
                 {k}
               </Text>
-              {isEditingThis ? (
-                <Text color="yellow" bold wrap="truncate-end">
-                  {' '}
-                  (editing in bottom bar…)
-                </Text>
-              ) : isToggleOnly ? (
-                <Text color="magenta" bold wrap="truncate-end">
-                  {' '}
-                  [Toggle Flag — passed straight-forward without value]
-                </Text>
-              ) : (
+              {row.disabled ? (
                 <>
                   <Text color="gray"> = </Text>
-                  <Text color="green" wrap="truncate-end">
-                    {truncateMiddle(v, maxValWidth)}
+                  <Text color="red" bold wrap="truncate-end">
+                    ⊘ disabled
+                  </Text>
+                  <Text color="gray" italic wrap="truncate-end">
+                    {' '}(skips [*]: {isToggleOnly ? 'toggle' : truncateMiddle(v, Math.max(8, maxValWidth - 20))})
                   </Text>
                 </>
-              )}
-            </Box>
-          );
-        })}
-
-        {inheritedOnlyEntries.map(([k, v]) => {
-          const isToggleOnly = isValuelessFlag(v);
-          return (
-            <Box key={`inherited-${k}`} paddingX={1} width={maxCols - 2} overflowX="hidden">
-              <Text color="gray" italic wrap="truncate-end">
-                {'  '}
-                {k}
-              </Text>
-              {isToggleOnly ? (
+              ) : isToggleOnly ? (
                 <>
                   <Text color="cyan" italic wrap="truncate-end">
                     {' '}
@@ -254,7 +318,7 @@ export const KeyValueEditor: React.FC<KeyValueEditorProps> = ({
 
         {hasMoreBelow && (
           <Text color="gray" dimColor wrap="truncate-end">
-            ↓ ({entries.length - endIndex} more below)
+            ↓ ({allRows.length - endIndex} more below)
           </Text>
         )}
       </Box>

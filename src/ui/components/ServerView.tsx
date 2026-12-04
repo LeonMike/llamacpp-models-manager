@@ -14,6 +14,7 @@ import {
   truncateMiddle,
   wrapTextToLines,
 } from '../hooks/useTerminalSize.js';
+import { useIsHelpModalOpen } from './HotkeysHelpModal.js';
 
 export interface ServerViewProps {
   presetPath: string;
@@ -52,6 +53,7 @@ export const ServerView: React.FC<ServerViewProps> = ({
 }) => {
   const [scrollOffset, setScrollOffset] = useState(0);
   const [autoFollow, setAutoFollow] = useState(true);
+  const isHelpOpen = useIsHelpModalOpen();
 
   const innerWidth = Math.max(40, columns - 2);
   const isNarrow = isNarrowTerminal(columns);
@@ -135,7 +137,7 @@ export const ServerView: React.FC<ServerViewProps> = ({
       setAutoFollow(true);
       setScrollOffset(Math.max(0, totalLines - 1));
     }
-  });
+  }, { isActive: !isHelpOpen });
 
   const statusBadge = (() => {
     switch (serverState.status) {

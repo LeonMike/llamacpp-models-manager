@@ -13,6 +13,7 @@ import {
 } from '../../core/model-tester.js';
 import { computeScrollWindow, isNarrowTerminal, truncateMiddle } from '../hooks/useTerminalSize.js';
 import { BOTTOM_TEXT_EDITOR_HEIGHT, BottomTextEditorBar } from './BottomTextEditorBar.js';
+import { useIsHelpModalOpen } from './HotkeysHelpModal.js';
 
 export interface AppSettingsViewProps {
   settings: AppTestSettings;
@@ -180,6 +181,7 @@ export const AppSettingsView: React.FC<AppSettingsViewProps> = ({
 }) => {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [isEditing, setIsEditing] = useState(false);
+  const isHelpOpen = useIsHelpModalOpen();
   const [draftVal, setDraftVal] = useState('');
 
   const updateEditing = (editing: boolean) => {
@@ -280,7 +282,7 @@ export const AppSettingsView: React.FC<AppSettingsViewProps> = ({
         });
       }
     },
-    { isActive: !isEditing }
+    { isActive: !isEditing && !isHelpOpen }
   );
 
   const innerWidth = Math.max(40, columns - 2);

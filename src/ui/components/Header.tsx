@@ -88,6 +88,9 @@ export const Header: React.FC<HeaderProps> = ({
               [● Unsaved - Ctrl+S]
             </Text>
           )}
+          <Text color="black" backgroundColor="yellow" bold wrap="truncate-end">
+            {' [?] Help '}
+          </Text>
         </Box>
       </Box>
 
@@ -113,7 +116,7 @@ export const Header: React.FC<HeaderProps> = ({
         {columns >= 145 && (
           <Box flexShrink={0}>
             <Text color="gray" wrap="truncate-end">
-              [Tab/S-Tab/1-5] View │ [Ctrl+S] Save │ [q] Quit
+              [Tab/S-Tab/1-5] View │ [Ctrl+S] Save │ [?] Help │ [q] Quit
             </Text>
           </Box>
         )}

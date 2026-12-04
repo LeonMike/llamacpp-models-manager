@@ -8,6 +8,7 @@ import {
   BottomTextEditorBar,
 } from './BottomTextEditorBar.js';
 import { KeyValueEditor } from './KeyValueEditor.js';
+import { useIsHelpModalOpen, useReportHelpContext } from './HotkeysHelpModal.js';
 
 export interface CommonConfigViewProps {
   common: CommonPresetConfig;
@@ -69,6 +70,8 @@ export const CommonConfigView: React.FC<CommonConfigViewProps> = ({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [isEditingField, setIsEditingField] = useState(false);
   const [draftVal, setDraftVal] = useState('');
+  const isHelpOpen = useIsHelpModalOpen();
+  useReportHelpContext(sectionMode === 'custom' ? 'common-config-custom' : null);
 
   const setSectionMode = (next: 'standard' | 'custom') => {
     setSectionModeState(next);
@@ -141,7 +144,7 @@ export const CommonConfigView: React.FC<CommonConfigViewProps> = ({
         }
       }
     },
-    { isActive: !isEditingField }
+    { isActive: !isEditingField && !isHelpOpen }
   );
 
   const innerWidth = Math.max(40, columns - 2);

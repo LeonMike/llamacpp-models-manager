@@ -22,6 +22,7 @@ import {
 } from '../../core/model-tester.js';
 import { computeScrollWindow, isNarrowTerminal, truncateMiddle } from '../hooks/useTerminalSize.js';
 import { BottomTextEditorBar } from './BottomTextEditorBar.js';
+import { useIsHelpModalOpen, useReportHelpContext } from './HotkeysHelpModal.js';
 
 export interface ModelProfilesBuilderViewProps {
   entry: ModelCatalogEntry;
@@ -97,6 +98,9 @@ export const ModelProfilesBuilderView: React.FC<ModelProfilesBuilderViewProps> =
   }, [entrySections, slotToSectionMap]);
 
   const totalSlotRows = slots.length + extraSections.length;
+
+  const isHelpOpen = useIsHelpModalOpen();
+  useReportHelpContext('model-profiles');
 
   const updateTyping = (typing: boolean) => {
     setIsTypingId(typing);
@@ -244,7 +248,7 @@ export const ModelProfilesBuilderView: React.FC<ModelProfilesBuilderViewProps> =
         }
       }
     },
-    { isActive: !isTypingId && !renamingSection }
+    { isActive: !isTypingId && !renamingSection && !isHelpOpen }
   );
 
   const innerWidth = Math.max(40, columns - 2);

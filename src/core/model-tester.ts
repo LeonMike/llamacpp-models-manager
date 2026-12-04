@@ -15,6 +15,7 @@ import {
 } from '../types/index.js';
 import {
   hasModelDraft,
+  isKeyDisabled,
   KNOWN_COMMON_KEYS,
   KNOWN_MODEL_KEYS,
 } from './preset-config.js';
@@ -172,22 +173,29 @@ export function buildModelTestCommandArgs(
 
   const mergedFlags = new Map<string, string | number | boolean>();
 
-  // 1. Apply common [*] settings first
+  // 1. Apply common [*] settings first (skipping any parameter explicitly disabled on this model)
   for (const k of KNOWN_COMMON_KEYS) {
+    if (isKeyDisabled(section, k)) {
+      continue;
+    }
     const val = common[k as keyof CommonPresetConfig];
     if (val !== undefined && val !== '') {
       mergedFlags.set(k, val as string | number | boolean);
     }
   }
   for (const [customK, customV] of Object.entries(common.custom)) {
-    if (customK.trim() && customV !== undefined && customV !== '') {
-      mergedFlags.set(customK.trim().replace(/^--+/, ''), customV);
+    const cleanK = customK.trim().replace(/^--+/, '');
+    if (cleanK && !isKeyDisabled(section, cleanK) && customV !== undefined && customV !== '') {
+      mergedFlags.set(cleanK, customV);
     }
   }
 
-  // 2. Override with per-model section settings
+  // 2. Override with per-model section settings (also honoring disabledKeys)
   const draftActive = hasModelDraft(section);
   for (const k of KNOWN_MODEL_KEYS) {
+    if (isKeyDisabled(section, k)) {
+      continue;
+    }
     if (!draftActive && (k === 'model-draft' || DRAFT_DEPENDENT_SET.has(k))) {
       continue;
     }
@@ -199,6 +207,7 @@ export function buildModelTestCommandArgs(
   for (const [customK, customV] of Object.entries(section.custom)) {
     const cleanK = customK.trim().replace(/^--+/, '');
     if (!cleanK || customV === undefined || customV === '') continue;
+    if (isKeyDisabled(section, cleanK)) continue;
     if (!draftActive && (cleanK === 'model-draft' || DRAFT_DEPENDENT_SET.has(cleanK))) {
       continue;
     }

@@ -300,6 +300,13 @@ export interface ModelPresetSection {
 
   // Arbitrary custom key-value flags
   custom: Record<string, string>;
+
+  /**
+   * Parameter keys explicitly disabled for this model configuration.
+   * Disabled keys are omitted from this model's preset and `llama cli` test args,
+   * even if a global default is set in `[*]`.
+   */
+  disabledKeys?: string[];
 }
 
 export interface PresetConfigDocument {

@@ -42,6 +42,7 @@ import {
 import { ModelEditorView } from './ModelEditorView.js';
 import { ModelInfoModal, ModelInfoModalData } from './ModelInfoModal.js';
 import { ModelProfilesBuilderView } from './ModelProfilesBuilderView.js';
+import { useIsHelpModalOpen } from './HotkeysHelpModal.js';
 
 export interface ModelListViewProps {
   scanResult: ScanResult;
@@ -159,6 +160,7 @@ export const ModelListView: React.FC<ModelListViewProps> = ({
   const [selectedModelId, setSelectedModelIdState] = useState<string | null>(null);
   const [builderEntryId, setBuilderEntryIdState] = useState<string | null>(null);
   const [infoModalData, setInfoModalDataState] = useState<ModelInfoModalData | null>(null);
+  const isHelpOpen = useIsHelpModalOpen();
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [filterText, setFilterText] = useState('');
   const [isSearching, setIsSearching] = useState(false);
@@ -728,7 +730,7 @@ export const ModelListView: React.FC<ModelListViewProps> = ({
         }
       }
     },
-    { isActive: !selectedModelId && !builderEntryId && !isSearching && !infoModalData }
+    { isActive: !selectedModelId && !builderEntryId && !isSearching && !infoModalData && !isHelpOpen }
   );
 
   // 0a. Floating GGUF Model Info Modal

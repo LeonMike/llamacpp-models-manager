@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import {
   ALL_CONFIGS_AVAILABLE_FILENAME,
   buildModelCatalog,
+  clearDisabledKey,
   computeInitialDisabledSectionIds,
   createEmptyPresetDocument,
   createSectionForSlot,
@@ -12,6 +13,7 @@ import {
   getAvailableCombinationSlots,
   getSectionCombinationKey,
   getSectionsForCatalogEntry,
+  isKeyDisabled,
   loadAllConfigsAvailableFile,
   loadPresetFile,
   mergePresetWithAllConfigs,
@@ -22,6 +24,7 @@ import {
   savePresetFile,
   serializePresetIni,
   syncPresetWithScan,
+  toggleDisabledKey,
 } from '../src/core/preset-config.js';
 import {
   isValuelessFlag,
@@ -648,6 +651,107 @@ mlock = true
     expect(serialized).toContain('load-mode = mmap+mlock');
     expect(serialized).toContain('load-mode = mlock');
     expect(serialized).not.toContain('no-mmap');
+  });
+
+  it('completely disables per-model parameters including skipping [*] global defaults, with lossless INI round-trip', () => {
+    const baseModelB: ModelPresetSection = {
+      sectionId: 'Model-B',
+      model: '/models/b.gguf',
+      temp: 0.9,
+      custom: { 'custom-flag': 'local' },
+    };
+
+    // Disabling temp clears local temp=0.9 and marks temp disabled
+    let modelB = toggleDisabledKey(baseModelB, 'temp');
+    expect(modelB.temp).toBeUndefined();
+    expect(isKeyDisabled(modelB, 'temp')).toBe(true);
+
+    // Disabling custom-flag clears local custom flag and marks it disabled
+    modelB = toggleDisabledKey(modelB, 'custom-flag');
+    expect(modelB.custom['custom-flag']).toBeUndefined();
+    expect(isKeyDisabled(modelB, 'custom-flag')).toBe(true);
+
+    // Disabling a toggle custom flag from [*]
+    modelB = toggleDisabledKey(modelB, 'no-warmup');
+    expect(isKeyDisabled(modelB, 'no-warmup')).toBe(true);
+
+    // Required identity keys cannot be disabled
+    expect(isKeyDisabled(toggleDisabledKey(modelB, 'model'), 'model')).toBe(false);
+
+    const doc: PresetConfigDocument = {
+      common: {
+        jinja: true,
+        temp: 0.7,
+        'ctx-size': 32768,
+        custom: {
+          'custom-flag': 'global-val',
+          'no-warmup': VALUELESS_FLAG_MARKER,
+        },
+      },
+      models: {
+        'Model-A': {
+          sectionId: 'Model-A',
+          model: '/models/a.gguf',
+          custom: {},
+        },
+        'Model-B': modelB,
+        'Model-C': {
+          sectionId: 'Model-C',
+          model: '/models/c.gguf',
+          temp: 0.2,
+          custom: {},
+        },
+      },
+    };
+
+    // Exported preset promotes `temp`, `custom-flag`, and `no-warmup` out of [*]
+    // so llama serve does NOT pass them to Model-B, while Model-A still receives them!
+    const exportedIni = serializePresetIni(doc);
+
+    const commonBlock = exportedIni.split('[Model-A]')[0]!;
+    const modelABlock = exportedIni.split('[Model-A]')[1]!.split('[Model-B]')[0]!;
+    const modelBBlock = exportedIni.split('[Model-B]')[1]!.split('[Model-C]')[0]!;
+    const modelCBlock = exportedIni.split('[Model-C]')[1]!;
+
+    // Non-disabled common keys remain active in [*]
+    expect(commonBlock).toContain('\njinja = true');
+    expect(commonBlock).toContain('\nctx-size = 32768');
+    // Promoted keys are NOT active INI lines in [*] (only comments)
+    expect(commonBlock).not.toMatch(/^temp\s*=/m);
+    expect(commonBlock).not.toMatch(/^custom-flag\s*=/m);
+    expect(commonBlock).not.toMatch(/^no-warmup\s*=/m);
+
+    // Model-A receives materialized inherited values
+    expect(modelABlock).toMatch(/^temp = 0\.7$/m);
+    expect(modelABlock).toMatch(/^custom-flag = global-val$/m);
+    expect(modelABlock).toMatch(/^no-warmup = true$/m);
+
+    // Model-B has NONE of the disabled parameters as active INI lines
+    expect(modelBBlock).not.toMatch(/^temp\s*=/m);
+    expect(modelBBlock).not.toMatch(/^custom-flag\s*=/m);
+    expect(modelBBlock).not.toMatch(/^no-warmup\s*=/m);
+
+    // Model-C keeps its explicit override temp = 0.2 and receives inherited custom flags
+    expect(modelCBlock).toMatch(/^temp = 0\.2$/m);
+    expect(modelCBlock).toMatch(/^custom-flag = global-val$/m);
+    expect(modelCBlock).toMatch(/^no-warmup = true$/m);
+
+    // Lossless round-trip: re-parsing the exported INI restores [*] common defaults,
+    // keeps Model-A inheriting (not explicit), and restores Model-B's disabledKeys!
+    const reparsed = parsePresetIni(exportedIni);
+    expect(reparsed.common.temp).toBe(0.7);
+    expect(reparsed.common.custom['custom-flag']).toBe('global-val');
+    expect(isValuelessFlag(reparsed.common.custom['no-warmup'])).toBe(true);
+    expect(reparsed.models['Model-A']?.temp).toBeUndefined();
+    expect(reparsed.models['Model-A']?.custom['custom-flag']).toBeUndefined();
+    expect(reparsed.models['Model-C']?.temp).toBe(0.2);
+    expect(isKeyDisabled(reparsed.models['Model-B']!, 'temp')).toBe(true);
+    expect(isKeyDisabled(reparsed.models['Model-B']!, 'custom-flag')).toBe(true);
+    expect(isKeyDisabled(reparsed.models['Model-B']!, 'no-warmup')).toBe(true);
+
+    // Clearing disabled key re-enables inheritance
+    const reEnabled = clearDisabledKey(reparsed.models['Model-B']!, 'temp');
+    expect(isKeyDisabled(reEnabled, 'temp')).toBe(false);
   });
 });
 

@@ -166,9 +166,87 @@ export function hasMmproj(section: Pick<ModelPresetSection, 'mmproj'>): boolean 
 }
 
 /**
+ * Checks whether a parameter key is explicitly disabled on a `ModelPresetSection`.
+ */
+export function isKeyDisabled(
+  section: Pick<ModelPresetSection, 'disabledKeys'>,
+  key: string
+): boolean {
+  if (!section.disabledKeys || section.disabledKeys.length === 0) return false;
+  const normalized = normalizeFlagKey(key);
+  return section.disabledKeys.some((k) => normalizeFlagKey(k) === normalized);
+}
+
+/**
+ * Removes a key from `section.disabledKeys` (re-enabling inheritance / explicit setting).
+ */
+export function clearDisabledKey(
+  section: ModelPresetSection,
+  key: string
+): ModelPresetSection {
+  if (!section.disabledKeys || section.disabledKeys.length === 0) return section;
+  const normalized = normalizeFlagKey(key);
+  const nextDisabled = section.disabledKeys.filter((k) => normalizeFlagKey(k) !== normalized);
+  const copy: ModelPresetSection = {
+    ...section,
+    custom: { ...section.custom },
+  };
+  if (nextDisabled.length > 0) {
+    copy.disabledKeys = nextDisabled;
+  } else {
+    delete copy.disabledKeys;
+  }
+  return copy;
+}
+
+/**
+ * Toggles whether a parameter key is completely disabled for a `ModelPresetSection`.
+ * Disabling a key clears any local value and suppresses inheriting the global `[*]` default.
+ */
+export function toggleDisabledKey(
+  section: ModelPresetSection,
+  key: string
+): ModelPresetSection {
+  const normalized = normalizeFlagKey(key);
+  if (!normalized || normalized === 'sectionId' || normalized === 'model') {
+    return section;
+  }
+
+  const copy: ModelPresetSection = {
+    ...section,
+    custom: { ...section.custom },
+    disabledKeys: section.disabledKeys ? [...section.disabledKeys] : [],
+  };
+
+  const existingIdx = copy.disabledKeys!.findIndex((k) => normalizeFlagKey(k) === normalized);
+  if (existingIdx !== -1) {
+    copy.disabledKeys!.splice(existingIdx, 1);
+    if (copy.disabledKeys!.length === 0) {
+      delete copy.disabledKeys;
+    }
+    return copy;
+  }
+
+  copy.disabledKeys!.push(normalized);
+
+  // Clear any explicit local value when disabling
+  if (KNOWN_MODEL_SET.has(normalized)) {
+    delete (copy as unknown as Record<string, unknown>)[normalized];
+  }
+  for (const customK of Object.keys(copy.custom)) {
+    if (normalizeFlagKey(customK) === normalized) {
+      delete copy.custom[customK];
+    }
+  }
+
+  return sanitizeDraftOptions(copy);
+}
+
+/**
  * Parses an INI-formatted `llama serve --models-preset` string into a `PresetConfigDocument`.
  * Supports `[*]` (as well as top-level keys before any section) as the common section.
  * Enforces the rule that draft-dependent keys are only retained if `model-draft` is present.
+ * Restores per-model disabled parameters (`# !disabled-params: ...`) and promoted common defaults.
  */
 export function parsePresetIni(content: string): PresetConfigDocument {
   const doc = createEmptyPresetDocument();
@@ -177,10 +255,59 @@ export function parsePresetIni(content: string): PresetConfigDocument {
   let currentSection = '*';
   const lines = content.split(/\r?\n/);
   const legacyLoadFlags = new Map<string, { noMmap?: boolean; mlock?: boolean }>();
+  const promotedCommonValues = new Map<string, string>();
+  const inheritedMarkersBySection = new Map<string, Set<string>>();
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
-    if (!line || line.startsWith('#') || line.startsWith(';')) {
+    if (!line) {
+      continue;
+    }
+
+    // Parse metadata directives stored in harmless INI comments
+    if (line.startsWith('#') || line.startsWith(';')) {
+      const commentBody = line.replace(/^[#;]\s*/, '');
+      if (currentSection === '*' && commentBody.startsWith('!promoted-common:')) {
+        const rest = commentBody.slice('!promoted-common:'.length).trim();
+        const eqIdx = rest.indexOf('=');
+        if (eqIdx !== -1) {
+          const rawK = rest.slice(0, eqIdx).trim();
+          const rawV = stripWrappingQuotes(rest.slice(eqIdx + 1).trim());
+          const key = normalizeFlagKey(rawK);
+          if (key) {
+            const isToggle = rawV === VALUELESS_FLAG_MARKER;
+            assignCommonProperty(doc.common, key, isToggle ? 'true' : rawV, isToggle);
+            promotedCommonValues.set(key, isToggle ? 'true' : rawV);
+          }
+        }
+      } else if (currentSection !== '*' && commentBody.startsWith('!disabled-params:')) {
+        const rest = commentBody.slice('!disabled-params:'.length).trim();
+        const section = doc.models[currentSection];
+        if (section && rest) {
+          const keys = rest
+            .split(',')
+            .map((k) => normalizeFlagKey(k))
+            .filter((k) => k && k !== 'sectionId' && k !== 'model');
+          if (keys.length > 0) {
+            const merged = new Set(section.disabledKeys ?? []);
+            for (const k of keys) merged.add(k);
+            section.disabledKeys = Array.from(merged);
+          }
+        }
+      } else if (currentSection !== '*' && commentBody.startsWith('!inherited-from-common:')) {
+        const rest = commentBody.slice('!inherited-from-common:'.length).trim();
+        if (rest) {
+          let set = inheritedMarkersBySection.get(currentSection);
+          if (!set) {
+            set = new Set<string>();
+            inheritedMarkersBySection.set(currentSection, set);
+          }
+          for (const k of rest.split(',')) {
+            const normalized = normalizeFlagKey(k);
+            if (normalized) set.add(normalized);
+          }
+        }
+      }
       continue;
     }
 
@@ -212,6 +339,17 @@ export function parsePresetIni(content: string): PresetConfigDocument {
 
     const key = normalizeFlagKey(rawKey);
     if (!key) continue;
+
+    // Skip materialized promoted-common lines on model sections when the value still matches [*]
+    if (currentSection !== '*') {
+      const inheritedSet = inheritedMarkersBySection.get(currentSection);
+      if (inheritedSet?.has(key)) {
+        const promotedVal = promotedCommonValues.get(key);
+        if (promotedVal === undefined || promotedVal === rawVal) {
+          continue;
+        }
+      }
+    }
 
     // Migrate deprecated `no-mmap` and `mlock` keys into `load-mode`
     if (key === 'no-mmap' || key === 'mlock') {
@@ -335,13 +473,41 @@ export function sanitizeDraftOptions(section: ModelPresetSection): ModelPresetSe
  * Serializes a `PresetConfigDocument` into a clean INI string for `llama serve --models-preset`.
  * Always emits `[*]` first for common configurations, followed by each `[<model-id>]` section.
  * Strictly omits draft-related keys when a model has no `model-draft`.
- * Optionally excludes disabled section IDs when exporting to the user's preset file.
+ *
+ * When a parameter present in `[*]` is disabled on one or more emitted model sections:
+ * - Unless `preserveCommon` is true (used for `.all_configs_available.ini`), that key is
+ *   promoted out of `[*]` into every emitted model section that did NOT disable or override it,
+ *   so `llama serve` truly omits the parameter for the model(s) that disabled it.
  */
 export function serializePresetIni(
   doc: PresetConfigDocument,
-  options: { excludeDisabled?: boolean } = {}
+  options: { excludeDisabled?: boolean; preserveCommon?: boolean } = {}
 ): string {
   const disabledSet = new Set(options.excludeDisabled ? doc.disabledSectionIds ?? [] : []);
+  const preserveCommon = options.preserveCommon ?? false;
+
+  // Collect emitted sections and determine which common [*] keys must be promoted out of [*]
+  const emittedSections: Array<{ sectionId: string; section: ModelPresetSection }> = [];
+  const keysDisabledByAnyEmittedSection = new Set<string>();
+
+  for (const [sectionKey, rawSection] of Object.entries(doc.models)) {
+    const sectionId = rawSection.sectionId || sectionKey;
+    if (disabledSet.has(sectionId)) {
+      continue;
+    }
+    emittedSections.push({ sectionId, section: rawSection });
+    if (rawSection.disabledKeys) {
+      for (const dk of rawSection.disabledKeys) {
+        const norm = normalizeFlagKey(dk);
+        if (norm) keysDisabledByAnyEmittedSection.add(norm);
+      }
+    }
+  }
+
+  // Track common keys that are promoted out of [*] so we can materialize them on non-disabled sections
+  const promotedKnownCommon = new Map<string, string | number | boolean>();
+  const promotedCustomCommon = new Map<string, string>();
+
   const lines: string[] = [
     '# Generated by llamacpp-ui-manager',
     '# Usage: llama serve --models-preset <this-file>',
@@ -353,7 +519,12 @@ export function serializePresetIni(
   for (const key of KNOWN_COMMON_KEYS) {
     const val = doc.common[key as keyof CommonPresetConfig];
     if (val !== undefined && val !== '') {
-      lines.push(`${key} = ${formatIniValue(val as string | number | boolean)}`);
+      if (!preserveCommon && keysDisabledByAnyEmittedSection.has(key)) {
+        promotedKnownCommon.set(key, val as string | number | boolean);
+        lines.push(`# !promoted-common: ${key} = ${formatIniValue(val as string | number | boolean)}`);
+      } else {
+        lines.push(`${key} = ${formatIniValue(val as string | number | boolean)}`);
+      }
     }
   }
 
@@ -362,7 +533,14 @@ export function serializePresetIni(
     if (!trimmedKey || customVal === undefined || customVal === '') {
       continue;
     }
-    if (isValuelessFlag(customVal)) {
+    const normKey = normalizeFlagKey(trimmedKey);
+    if (!preserveCommon && keysDisabledByAnyEmittedSection.has(normKey)) {
+      promotedCustomCommon.set(trimmedKey, customVal);
+      const commentVal = isValuelessFlag(customVal)
+        ? VALUELESS_FLAG_MARKER
+        : formatIniValue(customVal);
+      lines.push(`# !promoted-common: ${trimmedKey} = ${commentVal}`);
+    } else if (isValuelessFlag(customVal)) {
       lines.push(`${trimmedKey} = true`);
     } else {
       lines.push(`${trimmedKey} = ${formatIniValue(customVal)}`);
@@ -372,40 +550,80 @@ export function serializePresetIni(
   lines.push('');
 
   // 2. Emit per-model sections
-  for (const [sectionKey, rawSection] of Object.entries(doc.models)) {
-    const sectionId = rawSection.sectionId || sectionKey;
-    if (disabledSet.has(sectionId)) {
-      continue;
-    }
+  for (const { sectionId, section: rawSection } of emittedSections) {
     const draftActive = hasModelDraft(rawSection);
+    const sectionDisabledKeys = new Set(
+      (rawSection.disabledKeys ?? []).map((k) => normalizeFlagKey(k)).filter(Boolean)
+    );
 
     lines.push(`[${sectionId}]`);
+
+    if (sectionDisabledKeys.size > 0) {
+      lines.push(`# !disabled-params: ${Array.from(sectionDisabledKeys).join(', ')}`);
+    }
+
+    const materializedInheritedKeys: string[] = [];
+    const materializedLines: string[] = [];
 
     for (const key of KNOWN_MODEL_KEYS) {
       // CRITICAL RULE: Skip all draft-related keys if `model-draft` is not configured
       if (!draftActive && (key === 'model-draft' || DRAFT_DEPENDENT_SET.has(key))) {
         continue;
       }
+      if (sectionDisabledKeys.has(key)) {
+        continue;
+      }
 
       const val = rawSection[key as keyof ModelPresetSection];
       if (val !== undefined && val !== '') {
         lines.push(`${key} = ${formatIniValue(val as string | number | boolean)}`);
+      } else if (promotedKnownCommon.has(key)) {
+        materializedInheritedKeys.push(key);
+        materializedLines.push(`${key} = ${formatIniValue(promotedKnownCommon.get(key)!)}`);
       }
     }
 
+    const emittedCustomNormalized = new Set<string>();
     for (const [customKey, customVal] of Object.entries(rawSection.custom)) {
       const trimmedKey = customKey.trim();
       if (!trimmedKey || customVal === undefined || customVal === '') {
         continue;
       }
-      if (!draftActive && (trimmedKey === 'model-draft' || DRAFT_DEPENDENT_SET.has(trimmedKey))) {
+      const normKey = normalizeFlagKey(trimmedKey);
+      if (sectionDisabledKeys.has(normKey)) {
         continue;
       }
+      if (!draftActive && (normKey === 'model-draft' || DRAFT_DEPENDENT_SET.has(normKey))) {
+        continue;
+      }
+      emittedCustomNormalized.add(normKey);
       if (isValuelessFlag(customVal)) {
         lines.push(`${trimmedKey} = true`);
       } else {
         lines.push(`${trimmedKey} = ${formatIniValue(customVal)}`);
       }
+    }
+
+    // Materialize any promoted custom flags from [*] that this model did not disable or override
+    for (const [customKey, customVal] of promotedCustomCommon.entries()) {
+      const normKey = normalizeFlagKey(customKey);
+      if (sectionDisabledKeys.has(normKey) || emittedCustomNormalized.has(normKey)) {
+        continue;
+      }
+      if (!draftActive && (normKey === 'model-draft' || DRAFT_DEPENDENT_SET.has(normKey))) {
+        continue;
+      }
+      materializedInheritedKeys.push(customKey);
+      if (isValuelessFlag(customVal)) {
+        materializedLines.push(`${customKey} = true`);
+      } else {
+        materializedLines.push(`${customKey} = ${formatIniValue(customVal)}`);
+      }
+    }
+
+    if (materializedLines.length > 0) {
+      lines.push(`# !inherited-from-common: ${materializedInheritedKeys.join(', ')}`);
+      lines.push(...materializedLines);
     }
 
     lines.push('');
@@ -781,8 +999,8 @@ export async function saveAllConfigsAvailableFile(
 ): Promise<string> {
   const allConfigsPath = getAllConfigsFilePath(modelsDir);
   await fs.mkdir(path.dirname(allConfigsPath), { recursive: true });
-  // Always include all sections in .all_configs_available.ini
-  const serialized = serializePresetIni(doc, { excludeDisabled: false });
+  // Always include all sections in .all_configs_available.ini, preserving [*] intact
+  const serialized = serializePresetIni(doc, { excludeDisabled: false, preserveCommon: true });
   await fs.writeFile(allConfigsPath, serialized, 'utf8');
   return allConfigsPath;
 }

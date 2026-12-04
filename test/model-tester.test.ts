@@ -106,6 +106,21 @@ describe('model-tester (llama cli configuration test runner)', () => {
     expect(builtNoDraft.args).not.toContain('--model-draft');
     expect(builtNoDraft.args).not.toContain('--spec-draft-n-max');
     expect(builtNoDraft.args).not.toContain('--spec-type');
+
+    // Disabled parameters are completely omitted even when defined in [*] common settings
+    const sectionWithDisabled: ModelPresetSection = {
+      ...sectionWithoutDraft,
+      disabledKeys: ['jinja', 'temp', 'ctx-size', 'no-warmup'],
+    };
+    const builtWithDisabled = buildModelTestCommandArgs(
+      common,
+      sectionWithDisabled,
+      DEFAULT_APP_TEST_SETTINGS
+    );
+    expect(builtWithDisabled.args).not.toContain('--jinja');
+    expect(builtWithDisabled.args).not.toContain('--temp');
+    expect(builtWithDisabled.args).not.toContain('--ctx-size');
+    expect(builtWithDisabled.args).not.toContain('--no-warmup');
   });
 
   it('spawns only the specific test child process, captures output, and closes its exact PID immediately on completion or abort', async () => {

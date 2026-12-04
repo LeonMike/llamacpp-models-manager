@@ -11,7 +11,14 @@ import {
   ScannedGgufFile,
   SectionTestStatus,
 } from '../../types/index.js';
-import { hasMmproj, hasModelDraft, sanitizeDraftOptions } from '../../core/preset-config.js';
+import {
+  clearDisabledKey,
+  hasMmproj,
+  hasModelDraft,
+  isKeyDisabled,
+  sanitizeDraftOptions,
+  toggleDisabledKey,
+} from '../../core/preset-config.js';
 import {
   computeMaxMoeCpuLayers,
   detectSpecDraftType,
@@ -37,6 +44,7 @@ import {
 } from './BottomTextEditorBar.js';
 import { KeyValueEditor } from './KeyValueEditor.js';
 import { formatNumberInt, ModelInfoModal } from './ModelInfoModal.js';
+import { useIsHelpModalOpen, useReportHelpContext } from './HotkeysHelpModal.js';
 
 export interface ModelEditorViewProps {
   common: CommonPresetConfig;
@@ -319,6 +327,7 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
 
   // Floating GGUF Info Modal state ([i] hotkey)
   const [isInfoModalOpen, setIsInfoModalOpen] = useState(false);
+  const isHelpOpen = useIsHelpModalOpen();
 
   const categories = useMemo(() => {
     const base: Array<{ id: CategoryId; label: string }> = [
@@ -421,6 +430,8 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
       ? 'hardware'
       : activeCategory;
 
+  useReportHelpContext(effectiveCategory === 'custom' ? 'model-editor-custom' : 'model-editor');
+
   const activeFields: FieldSpec[] = useMemo(() => {
     switch (effectiveCategory) {
       case 'core':
@@ -484,9 +495,12 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
         (next as unknown as Record<string, unknown>)[field.key] = trimmed;
       }
 
+      // Setting/clearing a value via the editor re-enables the field if it was disabled
+      const reEnabled = clearDisabledKey(next, String(field.key));
+
       // Enforce rule: if `model-draft` was removed, strip draft-dependent options
-      sanitizeDraftOptions(next);
-      onChange(next);
+      sanitizeDraftOptions(reEnabled);
+      onChange(reEnabled);
     }
     updateEditing(false);
   };
@@ -620,7 +634,7 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
             ? cur === true || String(cur).toLowerCase() === 'true'
             : inherited === true || String(inherited).toLowerCase() === 'true';
         const nextVal = !effectiveCurrent;
-        onChange({ ...section, [field.key]: nextVal });
+        onChange(clearDisabledKey({ ...section, [field.key]: nextVal }, String(field.key)));
       } else if (key.return || input === 'e') {
         const field = activeFields[selectedIndex];
         if (field) {
@@ -628,20 +642,28 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
           setDraftVal(cur !== undefined ? String(cur) : '');
           updateEditing(true);
         }
+      } else if (input === 'd') {
+        const field = activeFields[selectedIndex];
+        if (field && field.key !== 'model' && field.key !== 'sectionId') {
+          onChange(toggleDisabledKey(section, String(field.key)));
+        }
       } else if (input === 'x' || key.delete) {
         const field = activeFields[selectedIndex];
         if (field && field.key !== 'model' && field.key !== 'sectionId') {
-          const next: ModelPresetSection = {
-            ...section,
-            custom: { ...section.custom },
-          };
+          const next: ModelPresetSection = clearDisabledKey(
+            {
+              ...section,
+              custom: { ...section.custom },
+            },
+            String(field.key)
+          );
           delete next[field.key];
           sanitizeDraftOptions(next);
           onChange(next);
         }
       }
     },
-    { isActive: !isEditingField && !isInfoModalOpen }
+    { isActive: !isEditingField && !isInfoModalOpen && !isHelpOpen }
   );
 
   // Render floating GGUF Model Info modal when [i] is pressed
@@ -860,7 +882,10 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
     switch (field.key) {
       case 'ctx-size': {
         if (maxContextLength !== undefined) {
-          const curRaw = section['ctx-size'] ?? getInheritedValueFromCommon(common, 'ctx-size');
+          const ctxDisabled = isKeyDisabled(section, 'ctx-size');
+          const curRaw = ctxDisabled
+            ? undefined
+            : section['ctx-size'] ?? getInheritedValueFromCommon(common, 'ctx-size');
           const curNum = curRaw !== undefined ? Number(curRaw) : NaN;
           if (Number.isFinite(curNum) && curNum > maxContextLength) {
             return {
@@ -1047,9 +1072,16 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
           <KeyValueEditor
             pairs={section.custom}
             inheritedPairs={common.custom}
-            onChange={(updatedCustom) =>
-              onChange(sanitizeDraftOptions({ ...section, custom: updatedCustom }))
-            }
+            disabledKeys={section.disabledKeys}
+            onToggleDisableKey={(key) => onChange(toggleDisabledKey(section, key))}
+            onChange={(updatedCustom) => {
+              // Re-enable any key that was explicitly added/edited in custom flags
+              let next: ModelPresetSection = { ...section, custom: updatedCustom };
+              for (const k of Object.keys(updatedCustom)) {
+                next = clearDisabledKey(next, k);
+              }
+              onChange(sanitizeDraftOptions(next));
+            }}
             isFocused={effectiveCategory === 'custom'}
             onFocusChange={(editing) => updateEditing(editing)}
             maxRows={Math.max(4, contentHeight - 5 - limitsStripRows)}
@@ -1059,7 +1091,7 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
           <Box flexDirection="column" width={innerWidth} overflowY="hidden" overflowX="hidden">
             <Box paddingX={1} width={innerWidth}>
               <Text color="gray" wrap="truncate-end">
-                [↑/↓] Select ({selectedIndex + 1}/{activeFields.length}) │ [Enter/e] Edit │ [Space] Toggle │ [x] Clear │ [i] Model Info │ [t] Test
+                [↑/↓] Select ({selectedIndex + 1}/{activeFields.length}) │ [Enter/e] Edit │ [Space] Bool │ [x] Inherit │ [d] Disable │ [i] Info │ [t] Test
               </Text>
             </Box>
 
@@ -1072,11 +1104,12 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
             {visibleFields.map((field, localIdx) => {
               const idx = startIndex + localIdx;
               const isSelected = idx === selectedIndex;
+              const isDisabled = isKeyDisabled(section, String(field.key));
               const val = section[field.key];
               const inheritedVal = getInheritedValueFromCommon(common, field.key);
-              const hasExplicitVal = val !== undefined && val !== '';
+              const hasExplicitVal = !isDisabled && val !== undefined && val !== '';
               const hasInheritedVal =
-                !hasExplicitVal && inheritedVal !== undefined && inheritedVal !== '';
+                !isDisabled && !hasExplicitVal && inheritedVal !== undefined && inheritedVal !== '';
               const isEditingThis = isSelected && isEditingField;
 
               return (
@@ -1088,7 +1121,12 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
                   overflowX="hidden"
                 >
                   <Box width={leftColWidth} overflowX="hidden" flexShrink={0}>
-                    <Text color={isSelected ? 'cyan' : 'white'} bold={isSelected} wrap="truncate-end">
+                    <Text
+                      color={isSelected ? 'cyan' : isDisabled ? 'red' : 'white'}
+                      bold={isSelected}
+                      dimColor={isDisabled && !isSelected}
+                      wrap="truncate-end"
+                    >
                       {isSelected ? '❯ ' : '  '}
                       {field.label}
                     </Text>
@@ -1097,6 +1135,17 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
                       <Text color="yellow" bold wrap="truncate-end">
                         (editing in bottom bar…)
                       </Text>
+                    ) : isDisabled ? (
+                      <>
+                        <Text color="red" bold wrap="truncate-end">
+                          ⊘ disabled
+                        </Text>
+                        {inheritedVal !== undefined && inheritedVal !== '' && (
+                          <Text color="gray" italic wrap="truncate-end">
+                            {' '}(skips [*]: {truncateMiddle(String(inheritedVal), Math.max(6, leftColWidth - field.label.length - 25))})
+                          </Text>
+                        )}
+                      </>
                     ) : hasExplicitVal ? (
                       <Text color="green" bold wrap="truncate-end">
                         {truncateMiddle(String(val), Math.max(10, leftColWidth - field.label.length - 6))}

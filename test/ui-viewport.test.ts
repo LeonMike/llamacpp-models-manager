@@ -10,6 +10,10 @@ import {
   buildGroupNavRows,
   getGroupKey,
 } from '../src/ui/components/ScanOrganizeView.js';
+import {
+  getHotkeysHelpForContext,
+  HelpContextId,
+} from '../src/ui/components/HotkeysHelpModal.js';
 import type { ModelGroup, ScannedGgufFile } from '../src/types/index.js';
 
 describe('UI viewport & vertical scrolling helpers', () => {
@@ -236,5 +240,54 @@ describe('ScanOrganizeView collapsible group navigation & per-item deletion', ()
     // 5. mtp row deletes only the mtp file
     const mtpTarget = buildDeleteTargetForGroupRow(rows[4]!);
     expect(mtpTarget?.filePaths).toEqual([mtpFile.filePath]);
+  });
+});
+
+describe('HotkeysHelpModal context-aware hotkey descriptions', () => {
+  const allContexts: HelpContextId[] = [
+    'models-list',
+    'model-editor',
+    'model-editor-custom',
+    'model-profiles',
+    'common-config',
+    'common-config-custom',
+    'scan-organize',
+    'app-settings',
+    'llama-serve',
+  ];
+
+  it('provides non-empty view-specific and global hotkeys (including ?) for every view context', () => {
+    for (const ctx of allContexts) {
+      const spec = getHotkeysHelpForContext(ctx);
+      expect(spec.contextId).toBe(ctx);
+      expect(spec.title.length).toBeGreaterThan(0);
+      expect(spec.sections.length).toBeGreaterThanOrEqual(2);
+      const allKeys = spec.sections.flatMap((s) => s.items.map((item) => item.key));
+      expect(allKeys).toContain('?');
+      for (const sec of spec.sections) {
+        expect(sec.items.length).toBeGreaterThan(0);
+        for (const item of sec.items) {
+          expect(item.description.trim().length).toBeGreaterThan(0);
+        }
+      }
+    }
+  });
+
+  it('reflects custom user-configured hotkeys in models-list and documents disable/info hotkeys in model-editor', () => {
+    const customSpec = getHotkeysHelpForContext('models-list', {
+      toggleExport: 'z',
+      mixProfiles: 'k',
+      testModel: 'u',
+    });
+    const listKeys = customSpec.sections[0]!.items.map((i) => i.key);
+    expect(listKeys).toContain('z');
+    expect(listKeys).toContain('k');
+    expect(listKeys).toContain('u');
+
+    const editorSpec = getHotkeysHelpForContext('model-editor');
+    const editorKeys = editorSpec.sections[0]!.items.map((i) => i.key);
+    expect(editorKeys).toContain('d');
+    expect(editorKeys).toContain('i');
+    expect(editorKeys).toContain('t');
   });
 });

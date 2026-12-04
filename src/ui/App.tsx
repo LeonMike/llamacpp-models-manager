@@ -48,6 +48,11 @@ import { ModelListView } from './components/ModelListView.js';
 import { AppSettingsView } from './components/AppSettingsView.js';
 import { ServerView } from './components/ServerView.js';
 import {
+  HelpContextId,
+  HelpOverlayContext,
+  HotkeysHelpModal,
+} from './components/HotkeysHelpModal.js';
+import {
   ORGANIZE_PROGRESS_BAR_HEIGHT,
   OrganizeProgressBar,
 } from './components/OrganizeProgressBar.js';
@@ -87,6 +92,8 @@ export const App: React.FC<AppProps> = ({
   const [isBusy, setIsBusy] = useState(true);
   const [isEditingText, setIsEditingText] = useState(false);
   const [isInSubScreen, setIsInSubScreen] = useState(false);
+  const [isHelpModalOpen, setIsHelpModalOpen] = useState(false);
+  const [subHelpContext, setSubHelpContext] = useState<HelpContextId | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>('Scanning models directory...');
 
   // Background file-by-file organization progress & pause/cancel controller
@@ -208,6 +215,7 @@ export const App: React.FC<AppProps> = ({
   const setActiveTab = (nextTab: ActiveTab) => {
     setActiveTabState(nextTab);
     setIsInSubScreen(false);
+    setSubHelpContext(null);
   };
 
   const refreshScanAndPreset = useCallback(
@@ -414,6 +422,17 @@ export const App: React.FC<AppProps> = ({
 
     // When a text input is active, it grabs the keyboard so organizing cannot be paused/cancelled by accident
     if (isEditingText) {
+      return;
+    }
+
+    // While Hotkeys Help modal is open, let HotkeysHelpModal handle all navigation & close keys
+    if (isHelpModalOpen) {
+      return;
+    }
+
+    // Global `?` hotkey opens the context-sensitive Hotkeys Help modal for the current view
+    if (input === '?' && !key.ctrl && !key.meta && !isBusy) {
+      setIsHelpModalOpen(true);
       return;
     }
 
@@ -625,46 +644,75 @@ export const App: React.FC<AppProps> = ({
   const totalModelCount = Object.keys(presetDoc.models).length;
   const enabledModelCount = Math.max(0, totalModelCount - disabledIds.length);
 
-  return (
-    <Box
-      flexDirection="column"
-      width={columns}
-      height={viewportRows}
-      overflowY="hidden"
-      overflowX="hidden"
-    >
-      <Header
-        activeTab={activeTab}
-        modelsDir={modelsDir}
-        presetPath={presetPath}
-        modelCount={enabledModelCount}
-        totalModelCount={totalModelCount}
-        hasUnsavedChanges={hasUnsavedChanges}
-        isServerRunning={serverState.status === 'running' || serverState.status === 'starting'}
-        statusMessage={statusMessage}
-        columns={columns}
-      />
+  const tabHelpContext: HelpContextId =
+    activeTab === 'models-config'
+      ? 'models-list'
+      : activeTab === 'common-config'
+      ? 'common-config'
+      : activeTab === 'scan-organize'
+      ? 'scan-organize'
+      : activeTab === 'app-settings'
+      ? 'app-settings'
+      : 'llama-serve';
+  const activeHelpContext: HelpContextId = subHelpContext ?? tabHelpContext;
 
-      {isBusy || !scanResult || !plan ? (
-        <Box padding={1} width={columns} height={contentHeight}>
-          <Text color="yellow" wrap="truncate-end">
-            ⏳ Working... {statusMessage}
-          </Text>
-        </Box>
-      ) : (
-        <Box
-          flexDirection="column"
-          width={columns}
-          height={contentHeight}
-          overflowY="hidden"
-          overflowX="hidden"
-        >
+  return (
+    <HelpOverlayContext.Provider
+      value={{
+        isHelpOpen: isHelpModalOpen,
+        setSubHelpContext,
+      }}
+    >
+      <Box
+        flexDirection="column"
+        width={columns}
+        height={viewportRows}
+        overflowY="hidden"
+        overflowX="hidden"
+      >
+        <Header
+          activeTab={activeTab}
+          modelsDir={modelsDir}
+          presetPath={presetPath}
+          modelCount={enabledModelCount}
+          totalModelCount={totalModelCount}
+          hasUnsavedChanges={hasUnsavedChanges}
+          isServerRunning={serverState.status === 'running' || serverState.status === 'starting'}
+          statusMessage={statusMessage}
+          columns={columns}
+        />
+
+        {isBusy || !scanResult || !plan ? (
+          <Box padding={1} width={columns} height={contentHeight}>
+            <Text color="yellow" wrap="truncate-end">
+              ⏳ Working... {statusMessage}
+            </Text>
+          </Box>
+        ) : (
           <Box
+            flexDirection="column"
             width={columns}
-            height={activeViewHeight}
+            height={contentHeight}
             overflowY="hidden"
             overflowX="hidden"
           >
+            {isHelpModalOpen && (
+              <HotkeysHelpModal
+                contextId={activeHelpContext}
+                customListHotkeys={testSettings.hotkeys}
+                contentHeight={activeViewHeight}
+                columns={columns}
+                onClose={() => setIsHelpModalOpen(false)}
+              />
+            )}
+
+            <Box
+              display={isHelpModalOpen ? 'none' : 'flex'}
+              width={columns}
+              height={activeViewHeight}
+              overflowY="hidden"
+              overflowX="hidden"
+            >
             {activeTab === 'scan-organize' && (
               <ScanOrganizeView
                 scanResult={scanResult}
@@ -749,13 +797,14 @@ export const App: React.FC<AppProps> = ({
             )}
           </Box>
 
-          {showExternalBottomProgressBar && organizeProgress && (
-            <Box paddingX={1} width={columns} flexShrink={0}>
-              <OrganizeProgressBar progress={organizeProgress} columns={columns} />
-            </Box>
-          )}
-        </Box>
-      )}
-    </Box>
+            {showExternalBottomProgressBar && organizeProgress && (
+              <Box paddingX={1} width={columns} flexShrink={0}>
+                <OrganizeProgressBar progress={organizeProgress} columns={columns} />
+              </Box>
+            )}
+          </Box>
+        )}
+      </Box>
+    </HelpOverlayContext.Provider>
   );
 };
