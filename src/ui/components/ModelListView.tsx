@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import {
@@ -39,6 +40,7 @@ import {
   BottomTextEditorBar,
 } from './BottomTextEditorBar.js';
 import { ModelEditorView } from './ModelEditorView.js';
+import { ModelInfoModal, ModelInfoModalData } from './ModelInfoModal.js';
 import { ModelProfilesBuilderView } from './ModelProfilesBuilderView.js';
 
 export interface ModelListViewProps {
@@ -156,6 +158,7 @@ export const ModelListView: React.FC<ModelListViewProps> = ({
 }) => {
   const [selectedModelId, setSelectedModelIdState] = useState<string | null>(null);
   const [builderEntryId, setBuilderEntryIdState] = useState<string | null>(null);
+  const [infoModalData, setInfoModalDataState] = useState<ModelInfoModalData | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [filterText, setFilterText] = useState('');
   const [isSearching, setIsSearching] = useState(false);
@@ -190,9 +193,17 @@ export const ModelListView: React.FC<ModelListViewProps> = ({
     nextModelId: string | null,
     nextBuilderId: string | null,
     nextFilter: string,
-    nextBatchOpen: boolean
+    nextBatchOpen: boolean,
+    nextInfoOpen = Boolean(infoModalData)
   ) => {
-    onSubScreenChange?.(Boolean(nextModelId || nextBuilderId || nextFilter || nextBatchOpen));
+    onSubScreenChange?.(
+      Boolean(nextModelId || nextBuilderId || nextFilter || nextBatchOpen || nextInfoOpen)
+    );
+  };
+
+  const setInfoModalData = (nextData: ModelInfoModalData | null) => {
+    setInfoModalDataState(nextData);
+    syncSubScreenState(selectedModelId, builderEntryId, filterText, isBatchModalOpen, Boolean(nextData));
   };
 
   const setSelectedModelId = (nextId: string | null) => {
@@ -501,7 +512,75 @@ export const ModelListView: React.FC<ModelListViewProps> = ({
         return;
       }
 
-      if (selectedModelId || builderEntryId || isSearching) return;
+      if (selectedModelId || builderEntryId || isSearching || infoModalData) return;
+
+      if (input === 'I' && navRows.length > 0) {
+        const current = navRows[selectedIndex];
+        if (!current) return;
+        const findFile = (fp?: string) => {
+          if (!fp) return undefined;
+          const res = path.resolve(fp);
+          const base = path.basename(res).toLowerCase();
+          return (
+            scanResult.files.find((f) => path.resolve(f.filePath) === res) ??
+            scanResult.files.find((f) => f.fileName.toLowerCase() === base)
+          );
+        };
+        if (current.type === 'model-header') {
+          const entry = current.entry;
+          const defaultSection = current.sections[0];
+          const modelFile = findFile(entry.modelPath);
+          const mmprojFile = defaultSection
+            ? hasMmproj(defaultSection)
+              ? findFile(defaultSection.mmproj)
+              : undefined
+            : findFile(entry.primaryMmprojPath);
+          const draftFile = defaultSection
+            ? hasModelDraft(defaultSection)
+              ? findFile(defaultSection['model-draft'])
+              : undefined
+            : findFile(entry.primaryMtpPath);
+          const isMoe = Boolean(entry.isMoe || defaultSection?.['n-cpu-moe'] !== undefined);
+          setInfoModalData({
+            title: entry.variantId,
+            section: defaultSection,
+            common,
+            isMoe,
+            ffnEnabled: !isMoe || defaultSection?.['n-cpu-ffn'] !== undefined,
+            modelFile,
+            mmprojFile,
+            draftFile,
+          });
+        } else if (current.type === 'child-section') {
+          const sec = current.section;
+          const isMoe = Boolean(current.parentEntry.isMoe || sec['n-cpu-moe'] !== undefined);
+          setInfoModalData({
+            title: `[${sec.sectionId}]`,
+            section: sec,
+            common,
+            isMoe,
+            ffnEnabled: !isMoe || sec['n-cpu-ffn'] !== undefined,
+            modelFile: findFile(sec.model),
+            mmprojFile: hasMmproj(sec) ? findFile(sec.mmproj) : undefined,
+            draftFile: hasModelDraft(sec) ? findFile(sec['model-draft']) : undefined,
+          });
+        } else if (current.type === 'standalone-section') {
+          const sec = current.section;
+          const modelFile = findFile(sec.model);
+          const isMoe = Boolean(modelFile?.isMoe || sec['n-cpu-moe'] !== undefined);
+          setInfoModalData({
+            title: `[${sec.sectionId}]`,
+            section: sec,
+            common,
+            isMoe,
+            ffnEnabled: !isMoe || sec['n-cpu-ffn'] !== undefined,
+            modelFile,
+            mmprojFile: hasMmproj(sec) ? findFile(sec.mmproj) : undefined,
+            draftFile: hasModelDraft(sec) ? findFile(sec['model-draft']) : undefined,
+          });
+        }
+        return;
+      }
 
       if (key.upArrow) {
         setSelectedIndex((prev) => Math.max(0, prev - 1));
@@ -649,8 +728,20 @@ export const ModelListView: React.FC<ModelListViewProps> = ({
         }
       }
     },
-    { isActive: !selectedModelId && !builderEntryId && !isSearching }
+    { isActive: !selectedModelId && !builderEntryId && !isSearching && !infoModalData }
   );
+
+  // 0a. Floating GGUF Model Info Modal
+  if (infoModalData) {
+    return (
+      <ModelInfoModal
+        data={infoModalData}
+        contentHeight={contentHeight}
+        columns={columns}
+        onClose={() => setInfoModalData(null)}
+      />
+    );
+  }
 
   // 0. Batch / Single Test Runner Modal
   if (isBatchModalOpen && batchSections.length > 0) {
@@ -905,6 +996,7 @@ export const ModelListView: React.FC<ModelListViewProps> = ({
         common={common}
         section={activeSection}
         isMoe={matchedEntry?.isMoe}
+        scannedFiles={scanResult.files}
         testSettings={testSettings}
         sectionTestStatus={testStatuses[selectedModelId]}
         onUpdateTestStatus={onUpdateTestStatus}
@@ -1028,7 +1120,7 @@ export const ModelListView: React.FC<ModelListViewProps> = ({
           </Box>
           <Box overflowX="hidden" width={innerWidth - 4}>
             <Text color="gray" wrap="truncate-end">
-              [{hotkeys.cycleDetailMode}] View:{detailMode === 'names-only' ? 'Names' : detailMode === 'names-and-configs' ? 'Configs' : 'Full'} │ [{hotkeys.toggleExport}] Toggle │ [Space] Expand │ [{hotkeys.mixProfiles}] Mix │ [Enter] Edit │ [{hotkeys.testModel}] Test │ [{hotkeys.testAll}] All │ [{hotkeys.filter}] Filter
+              [{hotkeys.cycleDetailMode}] View:{detailMode === 'names-only' ? 'Names' : detailMode === 'names-and-configs' ? 'Configs' : 'Full'} │ [I] Info │ [{hotkeys.toggleExport}] Toggle │ [Space] Expand │ [{hotkeys.mixProfiles}] Mix │ [Enter] Edit │ [{hotkeys.testModel}] Test │ [{hotkeys.testAll}] All │ [{hotkeys.filter}] Filter
             </Text>
           </Box>
         </Box>

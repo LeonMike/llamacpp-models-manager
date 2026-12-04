@@ -17,9 +17,49 @@ export interface GgufHeaderMetadata {
   sizeLabel?: string;
   fileType?: number;
   quantizationVersion?: number;
+  author?: string;
+  organization?: string;
+  license?: string;
+  description?: string;
+  // Architecture & sizing
+  contextLength?: number;
+  blockCount?: number;
+  embeddingLength?: number;
+  feedForwardLength?: number;
+  leadingDenseBlockCount?: number;
+  vocabSize?: number;
+  // Attention & KV cache
+  attentionHeadCount?: number;
+  attentionHeadCountKv?: number;
+  attentionKeyLength?: number;
+  attentionValueLength?: number;
+  slidingWindow?: number;
+  // RoPE / context scaling
+  ropeFreqBase?: number;
+  ropeScalingType?: string;
+  ropeScalingFactor?: number;
+  ropeOriginalContextLength?: number;
+  // Mixture of Experts (MoE)
   expertCount?: number;
   expertUsedCount?: number;
+  // Tokenizer & Chat Template
+  tokenizerModel?: string;
+  hasChatTemplate?: boolean;
+  hasThinkingTemplate?: boolean;
+  // Multimodal projector (clip.*)
+  clipHasVisionEncoder?: boolean;
+  clipHasAudioEncoder?: boolean;
+  clipProjectorType?: string;
+  clipImageSize?: number;
+  // Shards (split.*)
+  splitNo?: number;
+  splitCount?: number;
   rawKv: Record<string, string | number | boolean | bigint>;
+}
+
+export interface SpecDraftTypeSuggestion {
+  specType: string;
+  reason: string;
 }
 
 export type GgufFaultReason =

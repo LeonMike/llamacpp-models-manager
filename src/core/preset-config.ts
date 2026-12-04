@@ -13,7 +13,7 @@ import {
   VALUELESS_FLAG_MARKER,
 } from '../types/index.js';
 import { computeTargetFilePath } from './organizer.js';
-import { detectMoeModel } from './gguf-parser.js';
+import { detectMoeModel, detectSpecDraftType } from './gguf-parser.js';
 
 export const KNOWN_COMMON_KEYS = [
   'jinja',
@@ -637,9 +637,12 @@ export function createSectionForSlot(
   }
 
   if (slot.useMtp && (slot.mtpPath || entry.primaryMtpPath)) {
-    baseSection['model-draft'] = slot.mtpPath ?? entry.primaryMtpPath;
+    const mtpPath = slot.mtpPath ?? entry.primaryMtpPath!;
+    baseSection['model-draft'] = mtpPath;
     if (baseSection['spec-type'] === undefined) {
-      baseSection['spec-type'] = 'draft-mtp';
+      const matchedDraft = entry.availableMtpFiles.find((f) => f.filePath === mtpPath);
+      const detected = detectSpecDraftType(mtpPath, matchedDraft?.metadata);
+      baseSection['spec-type'] = detected?.specType ?? 'draft-mtp';
     }
   } else {
     delete baseSection['model-draft'];
@@ -723,7 +726,11 @@ export function syncPresetWithScan(
       }
       if (entry.primaryMtpPath) {
         defaultSec['model-draft'] = entry.primaryMtpPath;
-        defaultSec['spec-type'] = 'draft-mtp';
+        const matchedDraft = entry.availableMtpFiles.find(
+          (f) => f.filePath === entry.primaryMtpPath
+        );
+        const detected = detectSpecDraftType(entry.primaryMtpPath, matchedDraft?.metadata);
+        defaultSec['spec-type'] = detected?.specType ?? 'draft-mtp';
       }
       sanitizeDraftOptions(defaultSec);
       updatedModels[defaultSec.sectionId] = defaultSec;

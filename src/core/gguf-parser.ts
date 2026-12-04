@@ -6,6 +6,7 @@ import {
   GgufModelRole,
   ScannedGgufFile,
   ShardInfo,
+  SpecDraftTypeSuggestion,
 } from '../types/index.js';
 
 const GGUF_MAGIC = 0x46554747; // "GGUF" in little-endian ('G', 'G', 'U', 'F')
@@ -269,10 +270,102 @@ const INTERESTING_KEYS = new Set([
   'general.file_type',
   'general.quantization_version',
   'general.type',
+  'general.author',
+  'general.organization',
+  'general.license',
+  'general.license.name',
+  'general.description',
   'clip.has_vision_encoder',
+  'clip.has_audio_encoder',
   'clip.has_text_encoder',
   'clip.projector_type',
+  'clip.vision.image_size',
+  'tokenizer.chat_template',
+  'tokenizer.ggml.model',
+  'tokenizer.ggml.pre',
+  'tokenizer.ggml.vocab_size',
+  'split.no',
+  'split.count',
+  'split.tensors.count',
 ]);
+
+function isInterestingGgufKey(key: string): boolean {
+  if (
+    INTERESTING_KEYS.has(key) ||
+    key.startsWith('general.') ||
+    key.startsWith('clip.') ||
+    key.startsWith('split.')
+  ) {
+    return true;
+  }
+  return (
+    key.endsWith('.context_length') ||
+    key.endsWith('.block_count') ||
+    key.endsWith('.embedding_length') ||
+    key.endsWith('.feed_forward_length') ||
+    key.endsWith('.leading_dense_block_count') ||
+    key.endsWith('.vocab_size') ||
+    key.endsWith('.attention.head_count') ||
+    key.endsWith('.attention.head_count_kv') ||
+    key.endsWith('.attention.key_length') ||
+    key.endsWith('.attention.value_length') ||
+    key.endsWith('.attention.sliding_window') ||
+    key.endsWith('.rope.freq_base') ||
+    key.endsWith('.rope.scaling.type') ||
+    key.endsWith('.rope.scaling.factor') ||
+    key.endsWith('.rope.scaling.original_context_length') ||
+    key.endsWith('.expert_count') ||
+    key.endsWith('.expert_used_count') ||
+    key.endsWith('.nextn_predict_layers') ||
+    key.includes('mtp') ||
+    key.includes('draft') ||
+    key.includes('eagle')
+  );
+}
+
+function toSafeNumber(val: string | number | boolean | bigint | undefined): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'bigint') {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+}
+
+function findArchNumeric(
+  rawKv: Record<string, string | number | boolean | bigint>,
+  arch: string | undefined,
+  suffix: string
+): number | undefined {
+  if (arch) {
+    const exact = toSafeNumber(rawKv[`${arch}.${suffix}`]);
+    if (exact !== undefined) return exact;
+  }
+  for (const [k, v] of Object.entries(rawKv)) {
+    if (k.endsWith(`.${suffix}`)) {
+      const n = toSafeNumber(v);
+      if (n !== undefined) return n;
+    }
+  }
+  return undefined;
+}
+
+function findArchString(
+  rawKv: Record<string, string | number | boolean | bigint>,
+  arch: string | undefined,
+  suffix: string
+): string | undefined {
+  if (arch) {
+    const exact = rawKv[`${arch}.${suffix}`];
+    if (typeof exact === 'string' && exact.trim().length > 0) return exact.trim();
+  }
+  for (const [k, v] of Object.entries(rawKv)) {
+    if (k.endsWith(`.${suffix}`) && typeof v === 'string' && v.trim().length > 0) {
+      return v.trim();
+    }
+  }
+  return undefined;
+}
 
 /**
  * Reads the binary GGUF header from disk, extracting general.* metadata keys
@@ -313,14 +406,7 @@ export async function readGgufHeader(filePath: string): Promise<GgufHeaderMetada
       try {
         const key = reader.readString();
         const valType = reader.readUInt32() as GgufValueType;
-        const isInteresting =
-          INTERESTING_KEYS.has(key) ||
-          key.startsWith('general.') ||
-          key.startsWith('clip.') ||
-          key.endsWith('.expert_count') ||
-          key.endsWith('.expert_used_count') ||
-          key.includes('mtp') ||
-          key.includes('draft');
+        const isInteresting = isInterestingGgufKey(key);
 
         const value = reader.readValue(valType, !isInteresting);
         if (isInteresting && value !== undefined) {
@@ -344,32 +430,82 @@ export async function readGgufHeader(filePath: string): Promise<GgufHeaderMetada
       }
     }
 
-    let expertCount: number | undefined;
-    let expertUsedCount: number | undefined;
-    for (const [k, v] of Object.entries(rawKv)) {
-      if (k.endsWith('.expert_count') && typeof v === 'number') {
-        expertCount = v;
-      } else if (k.endsWith('.expert_used_count') && typeof v === 'number') {
-        expertUsedCount = v;
-      }
-    }
+    const arch =
+      typeof rawKv['general.architecture'] === 'string' ? rawKv['general.architecture'] : undefined;
+    const chatTemplateStr =
+      typeof rawKv['tokenizer.chat_template'] === 'string'
+        ? rawKv['tokenizer.chat_template']
+        : undefined;
+    const hasChatTemplate =
+      chatTemplateStr !== undefined ? chatTemplateStr.trim().length > 0 : undefined;
+    const hasThinkingTemplate =
+      chatTemplateStr !== undefined
+        ? /<think>|<\/think>|enable_thinking|reasoning_content/i.test(chatTemplateStr)
+        : undefined;
+
+    const license =
+      typeof rawKv['general.license.name'] === 'string'
+        ? rawKv['general.license.name']
+        : typeof rawKv['general.license'] === 'string'
+        ? rawKv['general.license']
+        : undefined;
 
     return {
       version,
       tensorCount,
       kvCount,
-      architecture: typeof rawKv['general.architecture'] === 'string' ? rawKv['general.architecture'] : undefined,
+      architecture: arch,
       name: typeof rawKv['general.name'] === 'string' ? rawKv['general.name'] : undefined,
       basename: typeof rawKv['general.basename'] === 'string' ? rawKv['general.basename'] : undefined,
       finetune: typeof rawKv['general.finetune'] === 'string' ? rawKv['general.finetune'] : undefined,
       sizeLabel: typeof rawKv['general.size_label'] === 'string' ? rawKv['general.size_label'] : undefined,
-      fileType: typeof rawKv['general.file_type'] === 'number' ? rawKv['general.file_type'] : undefined,
-      quantizationVersion:
-        typeof rawKv['general.quantization_version'] === 'number'
-          ? rawKv['general.quantization_version']
+      fileType: toSafeNumber(rawKv['general.file_type']),
+      quantizationVersion: toSafeNumber(rawKv['general.quantization_version']),
+      author: typeof rawKv['general.author'] === 'string' ? rawKv['general.author'] : undefined,
+      organization:
+        typeof rawKv['general.organization'] === 'string' ? rawKv['general.organization'] : undefined,
+      license,
+      description:
+        typeof rawKv['general.description'] === 'string' ? rawKv['general.description'] : undefined,
+      contextLength: findArchNumeric(rawKv, arch, 'context_length'),
+      blockCount: findArchNumeric(rawKv, arch, 'block_count'),
+      embeddingLength: findArchNumeric(rawKv, arch, 'embedding_length'),
+      feedForwardLength: findArchNumeric(rawKv, arch, 'feed_forward_length'),
+      leadingDenseBlockCount: findArchNumeric(rawKv, arch, 'leading_dense_block_count'),
+      vocabSize:
+        findArchNumeric(rawKv, arch, 'vocab_size') ?? toSafeNumber(rawKv['tokenizer.ggml.vocab_size']),
+      attentionHeadCount: findArchNumeric(rawKv, arch, 'attention.head_count'),
+      attentionHeadCountKv: findArchNumeric(rawKv, arch, 'attention.head_count_kv'),
+      attentionKeyLength: findArchNumeric(rawKv, arch, 'attention.key_length'),
+      attentionValueLength: findArchNumeric(rawKv, arch, 'attention.value_length'),
+      slidingWindow: findArchNumeric(rawKv, arch, 'attention.sliding_window'),
+      ropeFreqBase: findArchNumeric(rawKv, arch, 'rope.freq_base'),
+      ropeScalingType: findArchString(rawKv, arch, 'rope.scaling.type'),
+      ropeScalingFactor: findArchNumeric(rawKv, arch, 'rope.scaling.factor'),
+      ropeOriginalContextLength: findArchNumeric(rawKv, arch, 'rope.scaling.original_context_length'),
+      expertCount: findArchNumeric(rawKv, arch, 'expert_count'),
+      expertUsedCount: findArchNumeric(rawKv, arch, 'expert_used_count'),
+      tokenizerModel:
+        typeof rawKv['tokenizer.ggml.model'] === 'string'
+          ? rawKv['tokenizer.ggml.model']
           : undefined,
-      expertCount,
-      expertUsedCount,
+      hasChatTemplate,
+      hasThinkingTemplate,
+      clipHasVisionEncoder:
+        typeof rawKv['clip.has_vision_encoder'] === 'boolean'
+          ? rawKv['clip.has_vision_encoder']
+          : undefined,
+      clipHasAudioEncoder:
+        typeof rawKv['clip.has_audio_encoder'] === 'boolean'
+          ? rawKv['clip.has_audio_encoder']
+          : undefined,
+      clipProjectorType:
+        typeof rawKv['clip.projector_type'] === 'string'
+          ? rawKv['clip.projector_type']
+          : undefined,
+      clipImageSize: toSafeNumber(rawKv['clip.vision.image_size']),
+      splitNo: toSafeNumber(rawKv['split.no']),
+      splitCount: toSafeNumber(rawKv['split.count']),
       rawKv,
     };
   } catch {
@@ -602,6 +738,146 @@ export function detectMoeModel(fileName: string, metadata: GgufHeaderMetadata | 
   }
 
   return false;
+}
+
+/**
+ * Auto-detects the recommended `llama serve` `--spec-type` value for a given `model-draft`
+ * file path and optional GGUF header metadata.
+ */
+export function detectSpecDraftType(
+  draftFilePath: string | undefined,
+  draftMetadata?: GgufHeaderMetadata | null
+): SpecDraftTypeSuggestion | null {
+  if (!draftFilePath || draftFilePath.trim().length === 0) {
+    return null;
+  }
+
+  const fileName = path.basename(draftFilePath);
+  const combinedText = [
+    fileName,
+    draftMetadata?.architecture,
+    draftMetadata?.name,
+    draftMetadata?.basename,
+    draftMetadata?.finetune,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const rawKv = draftMetadata?.rawKv ?? {};
+  const rawKeys = Object.keys(rawKv);
+
+  // 1. Multi-Token Prediction (MTP)
+  if (
+    rawKv['general.type'] === 'mtp' ||
+    rawKeys.some((k) => /nextn_predict_layers|mtp/i.test(k)) ||
+    /(?:^|[-_.\s])mtp(?:$|[-_.\s\d])/i.test(combinedText)
+  ) {
+    return {
+      specType: 'draft-mtp',
+      reason: 'Detected Multi-Token Prediction (MTP) draft model',
+    };
+  }
+
+  // 2. EAGLE / EAGLE-3 speculative draft
+  if (/(?:^|[-_.\s])eagle[-_.]?3(?:$|[-_.\s])/i.test(combinedText)) {
+    return {
+      specType: 'eagle3',
+      reason: 'Detected EAGLE-3 speculative draft model',
+    };
+  }
+  if (
+    rawKeys.some((k) => /eagle/i.test(k)) ||
+    /(?:^|[-_.\s])eagle(?:$|[-_.\s\d])/i.test(combinedText)
+  ) {
+    return {
+      specType: 'eagle',
+      reason: 'Detected EAGLE speculative draft model',
+    };
+  }
+
+  // 3. Standard speculative draft model
+  if (
+    rawKv['general.type'] === 'draft' ||
+    /(?:^|[-_.\s])draft(?:$|[-_.\s])/i.test(combinedText) ||
+    (draftMetadata?.architecture && draftMetadata.architecture.toLowerCase() !== 'clip')
+  ) {
+    return {
+      specType: 'draft',
+      reason: 'Detected standard speculative draft model',
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Returns the maximum number of MoE layers that can be kept on CPU (`n-cpu-moe`).
+ */
+export function computeMaxMoeCpuLayers(
+  metadata: GgufHeaderMetadata | null | undefined
+): number | undefined {
+  if (!metadata || metadata.blockCount === undefined) {
+    return undefined;
+  }
+  const leadingDense = metadata.leadingDenseBlockCount;
+  if (leadingDense !== undefined && leadingDense >= 0 && leadingDense < metadata.blockCount) {
+    return metadata.blockCount - leadingDense;
+  }
+  return metadata.blockCount;
+}
+
+function getKvCacheTypeBytesPerElement(cacheType?: string): number {
+  const normalized = (cacheType ?? 'f16').trim().toLowerCase();
+  switch (normalized) {
+    case 'f32':
+      return 4;
+    case 'f16':
+    case 'bf16':
+      return 2;
+    case 'q8_0':
+      return 34 / 32; // 1.0625 bytes/elem
+    case 'q5_0':
+    case 'q5_1':
+      return 22 / 32; // 0.6875 bytes/elem
+    case 'q4_0':
+    case 'q4_1':
+    case 'iq4_nl':
+      return 18 / 32; // 0.5625 bytes/elem
+    default:
+      return 2;
+  }
+}
+
+/**
+ * Estimates KV cache memory usage in bytes per token from GGUF architecture metadata.
+ */
+export function estimateKvCacheBytesPerToken(
+  metadata: GgufHeaderMetadata | null | undefined,
+  cacheTypeK?: string,
+  cacheTypeV?: string
+): number | null {
+  if (!metadata || metadata.blockCount === undefined) {
+    return null;
+  }
+  const headCountKv = metadata.attentionHeadCountKv ?? metadata.attentionHeadCount;
+  if (!headCountKv || headCountKv <= 0) {
+    return null;
+  }
+
+  const fallbackHeadDim =
+    metadata.embeddingLength && metadata.attentionHeadCount && metadata.attentionHeadCount > 0
+      ? Math.floor(metadata.embeddingLength / metadata.attentionHeadCount)
+      : undefined;
+
+  const keyDim = metadata.attentionKeyLength ?? fallbackHeadDim;
+  const valueDim = metadata.attentionValueLength ?? keyDim;
+  if (!keyDim || !valueDim || keyDim <= 0 || valueDim <= 0) {
+    return null;
+  }
+
+  const bytesK = getKvCacheTypeBytesPerElement(cacheTypeK);
+  const bytesV = getKvCacheTypeBytesPerElement(cacheTypeV);
+  return metadata.blockCount * headCountKv * (keyDim * bytesK + valueDim * bytesV);
 }
 
 /**

@@ -3,14 +3,18 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  computeMaxMoeCpuLayers,
   detectModelFamily,
   detectModelRole,
   detectMoeModel,
   detectQuantization,
+  detectSpecDraftType,
+  estimateKvCacheBytesPerToken,
   inspectGgufFile,
   parseShardInfo,
   readGgufHeader,
 } from '../src/core/gguf-parser.js';
+import { buildModelInfoLines } from '../src/ui/components/ModelInfoModal.js';
 import { writeSyntheticGgufFile } from './helpers/gguf-fixture.js';
 
 describe('gguf-parser', () => {
@@ -121,6 +125,142 @@ describe('gguf-parser', () => {
     expect(detectMoeModel('Mixtral-8x7B-Instruct-v0.1-Q4_K_M.gguf', null)).toBe(true);
     expect(detectMoeModel('Qwen3-30B-A3B-Q8_0.gguf', null)).toBe(true);
     expect(detectMoeModel('Llama-3.1-8B-Instruct-Q4_K_M.gguf', null)).toBe(false);
+  });
+
+  it('extracts extended GGUF metadata (context_length, block_count, attention, RoPE, chat template) and estimates KV cache', async () => {
+    const filePath = path.join(tmpDir, 'Qwen3-30B-A3B-Q4_K_M.gguf');
+    await writeSyntheticGgufFile(filePath, [
+      { key: 'general.architecture', type: 'string', value: 'qwen3moe' },
+      { key: 'general.name', type: 'string', value: 'Qwen3 30B A3B' },
+      { key: 'general.author', type: 'string', value: 'Qwen' },
+      { key: 'general.license', type: 'string', value: 'apache-2.0' },
+      { key: 'qwen3moe.context_length', type: 'uint32', value: 131072 },
+      { key: 'qwen3moe.block_count', type: 'uint32', value: 48 },
+      { key: 'qwen3moe.leading_dense_block_count', type: 'uint32', value: 2 },
+      { key: 'qwen3moe.embedding_length', type: 'uint32', value: 2048 },
+      { key: 'qwen3moe.feed_forward_length', type: 'uint32', value: 6144 },
+      { key: 'qwen3moe.attention.head_count', type: 'uint32', value: 32 },
+      { key: 'qwen3moe.attention.head_count_kv', type: 'uint32', value: 4 },
+      { key: 'qwen3moe.attention.key_length', type: 'uint32', value: 128 },
+      { key: 'qwen3moe.attention.value_length', type: 'uint32', value: 128 },
+      { key: 'qwen3moe.expert_count', type: 'uint32', value: 128 },
+      { key: 'qwen3moe.expert_used_count', type: 'uint32', value: 8 },
+      { key: 'tokenizer.ggml.model', type: 'string', value: 'gpt2' },
+      {
+        key: 'tokenizer.chat_template',
+        type: 'string',
+        value: '{% if enable_thinking %}<think>{{ content }}</think>{% endif %}',
+      },
+    ]);
+
+    const header = await readGgufHeader(filePath);
+    expect(header).not.toBeNull();
+    expect(header?.contextLength).toBe(131072);
+    expect(header?.blockCount).toBe(48);
+    expect(header?.leadingDenseBlockCount).toBe(2);
+    expect(header?.embeddingLength).toBe(2048);
+    expect(header?.feedForwardLength).toBe(6144);
+    expect(header?.attentionHeadCount).toBe(32);
+    expect(header?.attentionHeadCountKv).toBe(4);
+    expect(header?.attentionKeyLength).toBe(128);
+    expect(header?.attentionValueLength).toBe(128);
+    expect(header?.tokenizerModel).toBe('gpt2');
+    expect(header?.hasChatTemplate).toBe(true);
+    expect(header?.hasThinkingTemplate).toBe(true);
+    expect(header?.author).toBe('Qwen');
+    expect(header?.license).toBe('apache-2.0');
+
+    // 48 total blocks - 2 leading dense blocks = 46 MoE layers
+    expect(computeMaxMoeCpuLayers(header)).toBe(46);
+
+    // KV cache per token @ f16/f16: 48 * 4 * (128*2 + 128*2) = 98,304 bytes/token
+    expect(estimateKvCacheBytesPerToken(header, 'f16', 'f16')).toBe(98304);
+  });
+
+  it('auto-detects speculative draft spec-type from filename and header metadata', () => {
+    expect(detectSpecDraftType(undefined, null)).toBeNull();
+    expect(detectSpecDraftType('/models/DeepSeek-V3-mtp-Q4_K_M.gguf', null)?.specType).toBe(
+      'draft-mtp'
+    );
+    expect(detectSpecDraftType('/models/Llama-3.3-eagle3-Q8_0.gguf', null)?.specType).toBe(
+      'eagle3'
+    );
+    expect(detectSpecDraftType('/models/Qwen2.5-eagle-Q8_0.gguf', null)?.specType).toBe('eagle');
+    expect(detectSpecDraftType('/models/Llama-3.2-1B-draft-Q4_K_M.gguf', null)?.specType).toBe(
+      'draft'
+    );
+    expect(
+      detectSpecDraftType('/models/Llama-3.2-1B-Q4_K_M.gguf', {
+        architecture: 'llama',
+        rawKv: {},
+      })?.specType
+    ).toBe('draft');
+  });
+
+  it('builds ModelInfoModal lines showing only limits for available configurations', () => {
+    const denseLines = buildModelInfoLines({
+      title: '[Llama-3.1-8B-Q4_K_M]',
+      section: {
+        sectionId: 'Llama-3.1-8B-Q4_K_M',
+        model: '/models/Llama-3.1-8B-Q4_K_M.gguf',
+        custom: {},
+      },
+      isMoe: false,
+      ffnEnabled: true,
+      modelMetadata: {
+        architecture: 'llama',
+        contextLength: 131072,
+        blockCount: 32,
+        rawKv: {},
+      },
+    });
+
+    const denseLabels = denseLines.map((l) => l.label ?? l.text ?? '');
+    expect(denseLabels).toContain('Max ctx-size');
+    expect(denseLabels).toContain('Max n-gpu-layers');
+    expect(denseLabels).toContain('Max n-cpu-ffn');
+    expect(denseLabels).not.toContain('Max n-cpu-moe');
+    expect(denseLabels).not.toContain('Max n-gpu-layers-draft');
+    expect(denseLabels).not.toContain('Suggested spec-type');
+    expect(denseLabels).not.toContain('Multimodal Projector (mmproj)');
+    expect(denseLabels).not.toContain('Speculative Draft / MTP (model-draft)');
+
+    const moeWithDraftLines = buildModelInfoLines({
+      title: '[DeepSeek-V3-Q4_K_M-mtp]',
+      section: {
+        sectionId: 'DeepSeek-V3-Q4_K_M-mtp',
+        model: '/models/DeepSeek-V3-Q4_K_M.gguf',
+        'model-draft': '/models/DeepSeek-V3-mtp-Q4_K_M.gguf',
+        custom: {},
+      },
+      isMoe: true,
+      ffnEnabled: false,
+      modelMetadata: {
+        architecture: 'deepseek2',
+        contextLength: 163840,
+        blockCount: 61,
+        leadingDenseBlockCount: 3,
+        expertCount: 256,
+        expertUsedCount: 8,
+        rawKv: {},
+      },
+      draftMetadata: {
+        architecture: 'deepseek2',
+        blockCount: 4,
+        rawKv: { 'general.type': 'mtp' },
+      },
+    });
+
+    const moeLabels = moeWithDraftLines.map((l) => l.label ?? l.text ?? '');
+    expect(moeLabels).toContain('Max n-cpu-moe');
+    expect(moeLabels).not.toContain('Max n-cpu-ffn');
+    expect(moeLabels).toContain('Max n-gpu-layers-draft');
+    expect(moeLabels).toContain('Suggested spec-type');
+    expect(moeLabels).toContain('Speculative Draft / MTP (model-draft)');
+    const draftLayersRow = moeWithDraftLines.find((l) => l.label === 'Max n-gpu-layers-draft');
+    expect(draftLayersRow?.value).toContain('0–4');
+    const specRow = moeWithDraftLines.find((l) => l.label === 'Suggested spec-type');
+    expect(specRow?.value).toContain('draft-mtp');
   });
 });
 

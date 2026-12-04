@@ -1,14 +1,22 @@
+import * as path from 'node:path';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import {
   AppTestSettings,
   CommonPresetConfig,
+  GgufHeaderMetadata,
   isValuelessFlag,
   ModelPresetSection,
   ModelTestRunResult,
+  ScannedGgufFile,
   SectionTestStatus,
 } from '../../types/index.js';
-import { hasModelDraft, sanitizeDraftOptions } from '../../core/preset-config.js';
+import { hasMmproj, hasModelDraft, sanitizeDraftOptions } from '../../core/preset-config.js';
+import {
+  computeMaxMoeCpuLayers,
+  detectSpecDraftType,
+  readGgufHeader,
+} from '../../core/gguf-parser.js';
 import {
   compareTokensPerSecond,
   getTestStatusColor,
@@ -28,11 +36,13 @@ import {
   BottomTextEditorBar,
 } from './BottomTextEditorBar.js';
 import { KeyValueEditor } from './KeyValueEditor.js';
+import { formatNumberInt, ModelInfoModal } from './ModelInfoModal.js';
 
 export interface ModelEditorViewProps {
   common: CommonPresetConfig;
   section: ModelPresetSection;
   isMoe?: boolean;
+  scannedFiles?: ScannedGgufFile[];
   testSettings: AppTestSettings;
   sectionTestStatus?: SectionTestStatus;
   onUpdateTestStatus?: (
@@ -208,6 +218,7 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
   common,
   section,
   isMoe = false,
+  scannedFiles = [],
   testSettings,
   sectionTestStatus,
   onUpdateTestStatus,
@@ -218,8 +229,96 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
   columns,
 }) => {
   const draftEnabled = hasModelDraft(section);
+  const mmprojEnabled = hasMmproj(section);
   const moeEnabled = isMoe || section['n-cpu-moe'] !== undefined;
   const ffnEnabled = !isMoe || section['n-cpu-ffn'] !== undefined;
+
+  // Resolve GGUF metadata for main model, optional mmproj, and optional model-draft
+  const findScannedFile = (filePath?: string): ScannedGgufFile | undefined => {
+    if (!filePath || !filePath.trim()) return undefined;
+    const resolved = path.resolve(filePath);
+    const base = path.basename(resolved).toLowerCase();
+    return (
+      scannedFiles.find((f) => path.resolve(f.filePath) === resolved) ??
+      scannedFiles.find((f) => f.fileName.toLowerCase() === base)
+    );
+  };
+
+  const scannedModelFile = useMemo(
+    () => findScannedFile(section.model),
+    [scannedFiles, section.model]
+  );
+  const scannedMmprojFile = useMemo(
+    () => (mmprojEnabled ? findScannedFile(section.mmproj) : undefined),
+    [scannedFiles, mmprojEnabled, section.mmproj]
+  );
+  const scannedDraftFile = useMemo(
+    () => (draftEnabled ? findScannedFile(section['model-draft']) : undefined),
+    [scannedFiles, draftEnabled, section['model-draft']]
+  );
+
+  const [fallbackModelMeta, setFallbackModelMeta] = useState<GgufHeaderMetadata | null>(null);
+  const [fallbackMmprojMeta, setFallbackMmprojMeta] = useState<GgufHeaderMetadata | null>(null);
+  const [fallbackDraftMeta, setFallbackDraftMeta] = useState<GgufHeaderMetadata | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!scannedModelFile && section.model) {
+      void readGgufHeader(section.model).then((m) => {
+        if (!cancelled) setFallbackModelMeta(m);
+      });
+    } else {
+      setFallbackModelMeta(null);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [scannedModelFile, section.model]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (mmprojEnabled && !scannedMmprojFile && section.mmproj) {
+      void readGgufHeader(section.mmproj).then((m) => {
+        if (!cancelled) setFallbackMmprojMeta(m);
+      });
+    } else {
+      setFallbackMmprojMeta(null);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [mmprojEnabled, scannedMmprojFile, section.mmproj]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (draftEnabled && !scannedDraftFile && section['model-draft']) {
+      void readGgufHeader(section['model-draft']).then((m) => {
+        if (!cancelled) setFallbackDraftMeta(m);
+      });
+    } else {
+      setFallbackDraftMeta(null);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [draftEnabled, scannedDraftFile, section['model-draft']]);
+
+  const modelMeta = scannedModelFile?.metadata ?? fallbackModelMeta;
+  const mmprojMeta = mmprojEnabled ? scannedMmprojFile?.metadata ?? fallbackMmprojMeta : null;
+  const draftMeta = draftEnabled ? scannedDraftFile?.metadata ?? fallbackDraftMeta : null;
+
+  const maxContextLength = modelMeta?.contextLength;
+  const maxGpuLayers = modelMeta?.blockCount;
+  const maxMoeCpuLayers = moeEnabled ? computeMaxMoeCpuLayers(modelMeta) : undefined;
+  const maxFfnCpuLayers = ffnEnabled ? modelMeta?.blockCount : undefined;
+  const maxDraftGpuLayers = draftEnabled ? draftMeta?.blockCount : undefined;
+  const specDraftSuggestion = useMemo(
+    () => (draftEnabled ? detectSpecDraftType(section['model-draft'], draftMeta) : null),
+    [draftEnabled, section['model-draft'], draftMeta]
+  );
+
+  // Floating GGUF Info Modal state ([i] hotkey)
+  const [isInfoModalOpen, setIsInfoModalOpen] = useState(false);
 
   const categories = useMemo(() => {
     const base: Array<{ id: CategoryId; label: string }> = [
@@ -446,8 +545,16 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
         return;
       }
 
+      if (isInfoModalOpen) {
+        return;
+      }
+
       if (effectiveCategory === 'custom') {
         if (!isEditingField) {
+          if (input === 'i' || input === 'I') {
+            setIsInfoModalOpen(true);
+            return;
+          }
           if (input === 't') {
             triggerModelTest();
             return;
@@ -475,6 +582,12 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
 
       if (key.escape || input === 'q' || input === 'b') {
         onBack();
+        return;
+      }
+
+      // Hotkey [i]: Open floating GGUF Model Info modal
+      if (input === 'i' || input === 'I') {
+        setIsInfoModalOpen(true);
         return;
       }
 
@@ -528,8 +641,32 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
         }
       }
     },
-    { isActive: !isEditingField }
+    { isActive: !isEditingField && !isInfoModalOpen }
   );
+
+  // Render floating GGUF Model Info modal when [i] is pressed
+  if (isInfoModalOpen) {
+    return (
+      <ModelInfoModal
+        data={{
+          title: `[${section.sectionId}]`,
+          section,
+          common,
+          isMoe: moeEnabled,
+          ffnEnabled,
+          modelFile: scannedModelFile,
+          modelMetadata: modelMeta,
+          mmprojFile: scannedMmprojFile,
+          mmprojMetadata: mmprojMeta,
+          draftFile: scannedDraftFile,
+          draftMetadata: draftMeta,
+        }}
+        contentHeight={contentHeight}
+        columns={columns}
+        onClose={() => setIsInfoModalOpen(false)}
+      />
+    );
+  }
 
   // Render Test Configuration Modal when active
   if (isTestModalOpen) {
@@ -691,8 +828,95 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
     );
   }
 
+  // Build compact limits summary strip showing ONLY limits applicable to the active configuration
+  const limitsSummaryParts: string[] = [];
+  if (maxContextLength !== undefined) {
+    limitsSummaryParts.push(`Max ctx: ${formatNumberInt(maxContextLength)}`);
+  }
+  if (maxGpuLayers !== undefined) {
+    limitsSummaryParts.push(`ngl: 0–${maxGpuLayers}`);
+  }
+  if (moeEnabled && maxMoeCpuLayers !== undefined) {
+    const exp =
+      modelMeta?.expertCount !== undefined
+        ? modelMeta.expertUsedCount !== undefined
+          ? ` (${modelMeta.expertCount}x${modelMeta.expertUsedCount})`
+          : ` (${modelMeta.expertCount}e)`
+        : '';
+    limitsSummaryParts.push(`ncmoe: 0–${maxMoeCpuLayers}${exp}`);
+  }
+  if (ffnEnabled && maxFfnCpuLayers !== undefined) {
+    limitsSummaryParts.push(`ncffn: 0–${maxFfnCpuLayers}`);
+  }
+  if (draftEnabled && maxDraftGpuLayers !== undefined) {
+    limitsSummaryParts.push(`ngld: 0–${maxDraftGpuLayers}`);
+  }
+  if (draftEnabled && specDraftSuggestion) {
+    limitsSummaryParts.push(`Suggested spec-type: ${specDraftSuggestion.specType}`);
+  }
+  const hasLimitsStrip = limitsSummaryParts.length > 0;
+
+  const getFieldDescriptionWithHint = (field: FieldSpec): { text: string; isWarning?: boolean } => {
+    switch (field.key) {
+      case 'ctx-size': {
+        if (maxContextLength !== undefined) {
+          const curRaw = section['ctx-size'] ?? getInheritedValueFromCommon(common, 'ctx-size');
+          const curNum = curRaw !== undefined ? Number(curRaw) : NaN;
+          if (Number.isFinite(curNum) && curNum > maxContextLength) {
+            return {
+              text: `⚠ Exceeds native max ${formatNumberInt(maxContextLength)} — ${field.description}`,
+              isWarning: true,
+            };
+          }
+          return { text: `[Max: ${formatNumberInt(maxContextLength)}] ${field.description}` };
+        }
+        return { text: field.description };
+      }
+      case 'fit-ctx':
+        return maxContextLength !== undefined
+          ? { text: `[Max: ${formatNumberInt(maxContextLength)}] ${field.description}` }
+          : { text: field.description };
+      case 'n-gpu-layers':
+        return maxGpuLayers !== undefined
+          ? { text: `[Max: 0–${maxGpuLayers} layers] ${field.description}` }
+          : { text: field.description };
+      case 'n-cpu-moe':
+        return moeEnabled && maxMoeCpuLayers !== undefined
+          ? { text: `[Max: 0–${maxMoeCpuLayers} MoE layers] ${field.description}` }
+          : { text: field.description };
+      case 'n-cpu-ffn':
+        return ffnEnabled && maxFfnCpuLayers !== undefined
+          ? { text: `[Max: 0–${maxFfnCpuLayers} layers] ${field.description}` }
+          : { text: field.description };
+      case 'n-gpu-layers-draft':
+        return draftEnabled && maxDraftGpuLayers !== undefined
+          ? { text: `[Max: 0–${maxDraftGpuLayers} draft layers] ${field.description}` }
+          : { text: field.description };
+      case 'spec-type':
+        return draftEnabled && specDraftSuggestion
+          ? {
+              text: `[Suggested: ${specDraftSuggestion.specType} — ${specDraftSuggestion.reason}]`,
+            }
+          : { text: field.description };
+      case 'jinja':
+      case 'chat-template':
+        if (modelMeta?.hasChatTemplate === true) {
+          return {
+            text: `[Embedded Jinja ✓${modelMeta.hasThinkingTemplate ? ' + thinking' : ''}] ${field.description}`,
+          };
+        }
+        if (modelMeta?.hasChatTemplate === false) {
+          return { text: `[No embedded template] ${field.description}` };
+        }
+        return { text: field.description };
+      default:
+        return { text: field.description };
+    }
+  };
+
   const bottomBarRows = isEditingField && effectiveCategory !== 'custom' ? BOTTOM_TEXT_EDITOR_HEIGHT : 0;
-  const maxVisibleRows = Math.max(2, contentHeight - 7 - bottomBarRows);
+  const limitsStripRows = hasLimitsStrip ? 1 : 0;
+  const maxVisibleRows = Math.max(2, contentHeight - 7 - limitsStripRows - bottomBarRows);
   const { startIndex, endIndex, hasMoreAbove, hasMoreBelow } = computeScrollWindow(
     activeFields.length,
     selectedIndex,
@@ -776,6 +1000,9 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
           </Box>
           {!isNarrowTerminal(columns) && (
             <Box flexShrink={0} gap={1}>
+              <Text color="cyan" bold wrap="truncate-end">
+                [i] Info
+              </Text>
               <Text color="black" backgroundColor="green" bold wrap="truncate-end">
                 {' [t] ▶ Try Config with llama cli '}
               </Text>
@@ -807,6 +1034,15 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
           })}
         </Box>
 
+        {/* Compact GGUF Limits Summary Strip (only displays limits for available configurations) */}
+        {hasLimitsStrip && (
+          <Box paddingX={1} width={innerWidth} flexShrink={0} overflowX="hidden">
+            <Text color="cyan" wrap="truncate-end">
+              ℹ {limitsSummaryParts.join(' │ ')} <Text color="gray">([i] full metadata)</Text>
+            </Text>
+          </Box>
+        )}
+
         {effectiveCategory === 'custom' ? (
           <KeyValueEditor
             pairs={section.custom}
@@ -816,14 +1052,14 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
             }
             isFocused={effectiveCategory === 'custom'}
             onFocusChange={(editing) => updateEditing(editing)}
-            maxRows={Math.max(4, contentHeight - 5)}
+            maxRows={Math.max(4, contentHeight - 5 - limitsStripRows)}
             maxCols={innerWidth}
           />
         ) : (
           <Box flexDirection="column" width={innerWidth} overflowY="hidden" overflowX="hidden">
             <Box paddingX={1} width={innerWidth}>
               <Text color="gray" wrap="truncate-end">
-                [↑/↓] Select ({selectedIndex + 1}/{activeFields.length}) │ [Enter/e] Edit in Bottom Bar │ [Space] Toggle Bool │ [x] Clear (Inherit) │ [t] Test Model
+                [↑/↓] Select ({selectedIndex + 1}/{activeFields.length}) │ [Enter/e] Edit │ [Space] Toggle │ [x] Clear │ [i] Model Info │ [t] Test
               </Text>
             </Box>
 
@@ -881,9 +1117,14 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
                     )}
                   </Box>
                   <Box flexGrow={1} overflowX="hidden">
-                    <Text color="gray" wrap="truncate-end">
-                      {field.description}
-                    </Text>
+                    {(() => {
+                      const desc = getFieldDescriptionWithHint(field);
+                      return (
+                        <Text color={desc.isWarning ? 'yellow' : 'gray'} wrap="truncate-end">
+                          {desc.text}
+                        </Text>
+                      );
+                    })()}
                   </Box>
                 </Box>
               );
@@ -912,8 +1153,8 @@ export const ModelEditorView: React.FC<ModelEditorViewProps> = ({
             getInheritedValueFromCommon(common, activeField.key) !== undefined
               ? `Inherited from [*]: (${String(
                   getInheritedValueFromCommon(common, activeField.key)
-                )}) — leave empty to inherit, or type to override`
-              : activeField.description
+                )}) — leave empty to inherit, or type to override (${getFieldDescriptionWithHint(activeField).text})`
+              : getFieldDescriptionWithHint(activeField).text
           }
           columns={columns}
           enablePathAutocomplete={Boolean(activeField.isPath)}
