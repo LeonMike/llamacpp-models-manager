@@ -550,6 +550,8 @@ export const ModelListView: React.FC<ModelListViewProps> = ({
             isMoe,
             ffnEnabled: !isMoe || defaultSection?.['n-cpu-ffn'] !== undefined,
             modelFile,
+            shardFiles: entry.allShardFiles,
+            engramFiles: entry.engramFiles,
             mmprojFile,
             draftFile,
           });
@@ -563,6 +565,8 @@ export const ModelListView: React.FC<ModelListViewProps> = ({
             isMoe,
             ffnEnabled: !isMoe || sec['n-cpu-ffn'] !== undefined,
             modelFile: findFile(sec.model),
+            shardFiles: current.parentEntry.allShardFiles,
+            engramFiles: current.parentEntry.engramFiles,
             mmprojFile: hasMmproj(sec) ? findFile(sec.mmproj) : undefined,
             draftFile: hasModelDraft(sec) ? findFile(sec['model-draft']) : undefined,
           });
@@ -1209,6 +1213,28 @@ export const ModelListView: React.FC<ModelListViewProps> = ({
                     </Box>
 
                     <Box flexShrink={0} gap={1}>
+                      {((entry.expectedShardTotal ?? 1) > 1 || (entry.shardCount ?? 1) > 1) && (() => {
+                        const count = entry.shardCount ?? 1;
+                        const expected = entry.expectedShardTotal ?? count;
+                        const hasIssue = Boolean(entry.shardsScattered || entry.isFaulty || count < expected);
+                        return (
+                          <Text
+                            color={hasIssue ? 'red' : 'cyan'}
+                            underline={isSelected}
+                            bold={hasIssue}
+                            wrap="truncate-end"
+                          >
+                            {hasIssue
+                              ? `[⚠ ${count}/${expected} shards]`
+                              : `[${count} shards]`}
+                          </Text>
+                        );
+                      })()}
+                      {(entry.engramFiles?.length ?? 0) > 0 && (
+                        <Text color="yellow" underline={isSelected} wrap="truncate-end">
+                          [engram]
+                        </Text>
+                      )}
                       {entry.isMoe && (
                         <Text color="yellow" underline={isSelected} bold wrap="truncate-end">
                           [MoE]

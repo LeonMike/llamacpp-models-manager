@@ -106,6 +106,81 @@ describe('gguf-parser', () => {
     expect(detectModelFamily('Gemma-3-27B-it-BF16.gguf', null)).toBe('gemma3');
   });
 
+  it('parses Qwen4 Unsloth Dynamic (UD-*) multi-part shards and falls back to GGUF split.* header keys', async () => {
+    const shard1 = parseShardInfo('Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf');
+    const shard2 = parseShardInfo('Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf');
+    expect(shard1).toEqual({
+      baseFilename: 'Qwen4-35B-A3B-UD-Q4_K_M.gguf',
+      index: 1,
+      total: 2,
+    });
+    expect(shard2).toEqual({
+      baseFilename: 'Qwen4-35B-A3B-UD-Q4_K_M.gguf',
+      index: 2,
+      total: 2,
+    });
+
+    const f1 = path.join(tmpDir, 'Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf');
+    await writeSyntheticGgufFile(f1, [
+      { key: 'general.architecture', type: 'string', value: 'qwen4moe' },
+      { key: 'general.basename', type: 'string', value: 'Qwen4-35B-A3B' },
+      { key: 'qwen4moe.expert_count', type: 'uint32', value: 128 },
+      { key: 'split.no', type: 'uint16', value: 0 },
+      { key: 'split.count', type: 'uint16', value: 2 },
+    ]);
+
+    const inspected = await inspectGgufFile(f1);
+    expect(inspected.family).toBe('qwen4moe');
+    expect(inspected.modelName).toBe('Qwen4-35B-A3B');
+    expect(inspected.quantization).toBe('UD-Q4_K_M');
+    expect(inspected.isMoe).toBe(true);
+    expect(inspected.shard).toEqual(shard1);
+
+    // Filename-only fallback for Qwen4 family and UD-* quant
+    expect(detectModelFamily('Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf', null)).toBe('qwen4');
+    expect(detectQuantization('Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf', null)).toBe('UD-Q4_K_M');
+
+    // Header split.no / split.count fallback when filename lacks -00001-of-00002 suffix
+    const nonStandardSplit = path.join(tmpDir, 'CustomSplitModel-Q4_K_M.gguf');
+    await writeSyntheticGgufFile(nonStandardSplit, [
+      { key: 'general.architecture', type: 'string', value: 'llama' },
+      { key: 'split.no', type: 'uint16', value: 1 },
+      { key: 'split.count', type: 'uint16', value: 3 },
+    ]);
+    const inspectedSplit = await inspectGgufFile(nonStandardSplit);
+    expect(inspectedSplit.shard).toEqual({
+      index: 2,
+      total: 3,
+      baseFilename: 'CustomSplitModel-Q4_K_M.gguf',
+    });
+  });
+
+  it('detects engram .gguf_file sidecars (both raw binary and GGUF-header) and extracts referencedFiles from model metadata', async () => {
+    // 1. Raw binary .gguf_file (no GGUF header) should NOT be flagged as invalid-header faulty
+    const rawEngram = path.join(tmpDir, 'Qwen4-35B-A3B-engram-Q8_0.gguf_file');
+    await fs.writeFile(rawEngram, Buffer.alloc(64, 0xab));
+
+    const inspectedRaw = await inspectGgufFile(rawEngram);
+    expect(inspectedRaw.role).toBe('engram');
+    expect(inspectedRaw.family).toBe('qwen4');
+    expect(inspectedRaw.modelName).toBe('Qwen4-35B-A3B');
+    expect(inspectedRaw.quantization).toBe('Q8_0');
+    expect(inspectedRaw.isFaulty).toBe(false);
+
+    // 2. Main GGUF referencing an engram .gguf_file in its header KV metadata
+    const mainModel = path.join(tmpDir, 'Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf');
+    await writeSyntheticGgufFile(mainModel, [
+      { key: 'general.architecture', type: 'string', value: 'qwen4moe' },
+      { key: 'general.basename', type: 'string', value: 'Qwen4-35B-A3B' },
+      { key: 'qwen4moe.engram.file', type: 'string', value: 'Qwen4-35B-A3B-engram-Q8_0.gguf_file' },
+    ]);
+
+    const inspectedMain = await inspectGgufFile(mainModel);
+    expect(inspectedMain.metadata.referencedFiles).toEqual([
+      'Qwen4-35B-A3B-engram-Q8_0.gguf_file',
+    ]);
+  });
+
   it('detects Mixture-of-Experts (MoE) models via GGUF expert_count header or filename heuristics', async () => {
     const moeFile = path.join(tmpDir, 'Qwen3-30B-A3B-Q4_K_M.gguf');
     await writeSyntheticGgufFile(moeFile, [

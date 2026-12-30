@@ -19,6 +19,7 @@ import {
   KNOWN_COMMON_KEYS,
   KNOWN_MODEL_KEYS,
 } from './preset-config.js';
+import { parseShardInfo } from './gguf-parser.js';
 
 export const MODEL_DETAIL_VISIBILITY_MODES: ModelDetailVisibilityMode[] = [
   'names-only',
@@ -305,6 +306,55 @@ export function terminateSpecificChildProcess(child: ChildProcess): void {
   }
 }
 
+/**
+ * Checks whether a multi-part sharded model has all sibling shards co-located in the
+ * same directory as `modelPath` before/when testing with `llama cli`.
+ * Returns a human-readable warning string if an issue is detected, or `null` if OK.
+ */
+export async function checkShardedModelPreFlight(modelPath: string): Promise<string | null> {
+  if (!modelPath || !modelPath.trim()) {
+    return null;
+  }
+  const fileName = path.basename(modelPath);
+  const shard = parseShardInfo(fileName);
+  if (!shard || shard.total <= 1) {
+    return null;
+  }
+
+  if (shard.index !== 1) {
+    return `Config points to shard ${shard.index}/${shard.total} (${fileName}), but llama.cpp requires shard 1 (00001-of-${String(shard.total).padStart(5, '0')}).`;
+  }
+
+  const dir = path.dirname(path.resolve(modelPath));
+  try {
+    const entries = await fs.readdir(dir);
+    const targetBase = shard.baseFilename.toLowerCase();
+    const presentIndices = new Set<number>();
+
+    for (const entryName of entries) {
+      const sibling = parseShardInfo(entryName);
+      if (sibling && sibling.baseFilename.toLowerCase() === targetBase) {
+        presentIndices.add(sibling.index);
+      }
+    }
+
+    const missing: number[] = [];
+    for (let i = 1; i <= shard.total; i++) {
+      if (!presentIndices.has(i)) {
+        missing.push(i);
+      }
+    }
+
+    if (missing.length > 0) {
+      return `Missing sibling shard(s) [${missing.join(', ')}] of ${shard.total} in "${dir}" — llama.cpp requires all shards in the same folder (run Organize in Tab 3 if scattered).`;
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
 export interface RunningTestController {
   pid?: number;
   commandLine: string;
@@ -340,6 +390,15 @@ export function startModelConfigurationTest(
   let lastStderrAt: number | null = null;
   let stdoutChunkCount = 0;
   const stdoutChunkTimes: number[] = [];
+
+  // Pre-flight check for multi-part sharded models (warns if sibling shards are missing/scattered)
+  void checkShardedModelPreFlight(section.model).then((shardWarning) => {
+    if (shardWarning) {
+      const note = `[⚠ Shard Pre-Flight Warning] ${shardWarning}\n`;
+      combinedOutput = note + combinedOutput;
+      onOutput?.(combinedOutput);
+    }
+  });
 
   // Close stdin immediately (`stdio: ['ignore', 'pipe', 'pipe']`) so interactive prompts in llama-cli hit EOF and exit immediately after responding
   const child = spawn(executable, args, {

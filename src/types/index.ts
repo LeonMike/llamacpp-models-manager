@@ -1,4 +1,4 @@
-export type GgufModelRole = 'model' | 'mmproj' | 'mtp';
+export type GgufModelRole = 'model' | 'mmproj' | 'mtp' | 'engram';
 
 export interface ShardInfo {
   index: number;      // 1-based shard index (e.g., 1 in 00001-of-00003)
@@ -54,6 +54,8 @@ export interface GgufHeaderMetadata {
   // Shards (split.*)
   splitNo?: number;
   splitCount?: number;
+  // External sidecar / engram file references discovered in GGUF metadata
+  referencedFiles?: string[];
   rawKv: Record<string, string | number | boolean | bigint>;
 }
 
@@ -67,7 +69,11 @@ export type GgufFaultReason =
   | 'truncated-header'
   | 'invalid-header'
   | 'zero-tensors'
-  | 'missing-shards';
+  | 'missing-shards'
+  | 'missing-primary-shard'
+  | 'duplicate-shards'
+  | 'scattered-shards'
+  | 'scattered-engram';
 
 export interface ScannedGgufFile {
   filePath: string;
@@ -93,6 +99,10 @@ export interface QuantizedModelVariant {
   quantization: string;
   primaryFile: ScannedGgufFile; // Shard 1 (or the single file) used as `model = ...`
   allShardFiles: ScannedGgufFile[]; // All shards belonging to this quantization variant
+  engramFiles?: ScannedGgufFile[];  // Paired engram / sidecar `.gguf_file` files that MUST live in the same folder
+  totalFileSize?: number;       // Combined size in bytes across all shards
+  shardsScattered?: boolean;    // True if shards or paired engram files currently reside in different directories
+  shardDirectories?: string[];  // Unique parent directories of shards/engram files when scattered
   isFaulty?: boolean;
   faultMessages?: string[];
 }
@@ -115,7 +125,13 @@ export interface ScanResult {
   faultyFiles?: ScannedGgufFile[];   // Corrupted, empty (0-byte), truncated, or incomplete GGUF files
 }
 
-export type MoveActionStatus = 'pending' | 'already-organized' | 'conflict' | 'moved' | 'error';
+export type MoveActionStatus =
+  | 'pending'
+  | 'already-organized'
+  | 'conflict'
+  | 'skipped'
+  | 'moved'
+  | 'error';
 
 export interface FileMoveOperation {
   sourcePath: string;
@@ -124,6 +140,7 @@ export interface FileMoveOperation {
   family: string;
   modelName: string;
   quantization?: string;
+  variantId?: string;
   status: MoveActionStatus;
   errorMessage?: string;
 }
@@ -341,6 +358,14 @@ export interface ModelCatalogEntry {
   quantization: string;
   modelPath: string;
   isMoe?: boolean;
+  shardCount?: number;
+  expectedShardTotal?: number;
+  totalFileSize?: number;
+  allShardFiles?: ScannedGgufFile[];
+  engramFiles?: ScannedGgufFile[];
+  shardsScattered?: boolean;
+  isFaulty?: boolean;
+  faultMessages?: string[];
   availableMmprojFiles: ScannedGgufFile[];
   availableMtpFiles: ScannedGgufFile[];
   primaryMmprojPath?: string;

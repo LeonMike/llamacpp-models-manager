@@ -753,5 +753,118 @@ mlock = true
     const reEnabled = clearDisabledKey(reparsed.models['Model-B']!, 'temp');
     expect(isKeyDisabled(reEnabled, 'temp')).toBe(false);
   });
+
+  it('syncs and serializes multi-part sharded models (e.g. Qwen4 UD-Q4_K_M) pointing strictly to shard 1', () => {
+    const shard1Path =
+      '/models/qwen4moe/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf';
+    const shard2Path =
+      '/models/qwen4moe/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf';
+
+    const mockScan: ScanResult = {
+      rootDir: '/models',
+      files: [],
+      orphanAuxFiles: [],
+      groups: [
+        {
+          family: 'qwen4moe',
+          modelName: 'Qwen4-35B-A3B',
+          mmprojFiles: [],
+          mtpFiles: [],
+          variants: [
+            {
+              id: 'Qwen4-35B-A3B-UD-Q4_K_M',
+              family: 'qwen4moe',
+              modelName: 'Qwen4-35B-A3B',
+              quantization: 'UD-Q4_K_M',
+              totalFileSize: 2048,
+              shardsScattered: false,
+              primaryFile: {
+                filePath: shard1Path,
+                fileName: 'Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf',
+                fileSize: 1024,
+                role: 'model',
+                family: 'qwen4moe',
+                modelName: 'Qwen4-35B-A3B',
+                quantization: 'UD-Q4_K_M',
+                isMoe: true,
+                shard: {
+                  index: 1,
+                  total: 2,
+                  baseFilename: 'Qwen4-35B-A3B-UD-Q4_K_M.gguf',
+                },
+                headerParsed: true,
+                metadata: { rawKv: {} },
+              },
+              allShardFiles: [
+                {
+                  filePath: shard1Path,
+                  fileName: 'Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf',
+                  fileSize: 1024,
+                  role: 'model',
+                  family: 'qwen4moe',
+                  modelName: 'Qwen4-35B-A3B',
+                  quantization: 'UD-Q4_K_M',
+                  isMoe: true,
+                  shard: {
+                    index: 1,
+                    total: 2,
+                    baseFilename: 'Qwen4-35B-A3B-UD-Q4_K_M.gguf',
+                  },
+                  headerParsed: true,
+                  metadata: { rawKv: {} },
+                },
+                {
+                  filePath: shard2Path,
+                  fileName: 'Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf',
+                  fileSize: 1024,
+                  role: 'model',
+                  family: 'qwen4moe',
+                  modelName: 'Qwen4-35B-A3B',
+                  quantization: 'UD-Q4_K_M',
+                  isMoe: true,
+                  shard: {
+                    index: 2,
+                    total: 2,
+                    baseFilename: 'Qwen4-35B-A3B-UD-Q4_K_M.gguf',
+                  },
+                  headerParsed: true,
+                  metadata: { rawKv: {} },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const catalog = buildModelCatalog(mockScan);
+    expect(catalog).toHaveLength(1);
+    expect(catalog[0]?.shardCount).toBe(2);
+    expect(catalog[0]?.expectedShardTotal).toBe(2);
+    expect(catalog[0]?.totalFileSize).toBe(2048);
+
+    // Even if an existing preset mistakenly pointed to shard 2, sync updates it to shard 1 while preserving settings
+    const existingDoc: PresetConfigDocument = {
+      common: { jinja: true, custom: {} },
+      models: {
+        'Qwen4-35B-A3B-UD-Q4_K_M': {
+          sectionId: 'Qwen4-35B-A3B-UD-Q4_K_M',
+          model: shard2Path,
+          'ctx-size': 32768,
+          custom: {},
+        },
+      },
+    };
+
+    const synced = syncPresetWithScan(mockScan, existingDoc);
+    expect(Object.keys(synced.models)).toEqual(['Qwen4-35B-A3B-UD-Q4_K_M']);
+    expect(synced.models['Qwen4-35B-A3B-UD-Q4_K_M']?.model).toBe(shard1Path);
+    expect(synced.models['Qwen4-35B-A3B-UD-Q4_K_M']?.['ctx-size']).toBe(32768);
+
+    const ini = serializePresetIni(synced);
+    expect(ini).toContain('[Qwen4-35B-A3B-UD-Q4_K_M]');
+    expect(ini).toContain(`model = ${shard1Path}`);
+    expect(ini).not.toContain('00002-of-00002');
+  });
 });
 

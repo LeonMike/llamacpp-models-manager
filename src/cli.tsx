@@ -6,7 +6,12 @@ import React from 'react';
 import { render } from 'ink';
 import { Command } from 'commander';
 import { scanModelsDirectory } from './core/scanner.js';
-import { createOrganizationPlan, executeOrganizationPlan } from './core/organizer.js';
+import {
+  applySkippedSourcePaths,
+  createOrganizationPlan,
+  executeOrganizationPlan,
+  matchSkipPatterns,
+} from './core/organizer.js';
 import {
   ALL_CONFIGS_AVAILABLE_FILENAME,
   loadPresetFile,
@@ -91,6 +96,9 @@ program
         console.log(
           `  • Quant ${variant.quantization.padEnd(8)} -> ${variant.primaryFile.fileName}${shardNote}  [section: ${variant.id}]`
         );
+        for (const engram of variant.engramFiles ?? []) {
+          console.log(`    ↳ Engram (.gguf_file) -> ${engram.fileName}`);
+        }
       }
       for (const mm of group.mmprojFiles) {
         console.log(`  • Shared mmproj    -> ${mm.fileName}`);
@@ -116,18 +124,25 @@ program
   )
   .argument('[dir]', 'Root directory containing GGUF models', '.')
   .option('--dry-run', 'Show planned file moves without modifying disk', false)
+  .option(
+    '--skip <patterns...>',
+    'Skip organizing files/models matching one or more glob or substring patterns'
+  )
   .option('-y, --yes', 'Execute planned file moves without interactive confirmation prompt', false)
-  .action(async (dir: string, opts: { dryRun: boolean; yes: boolean }) => {
+  .action(async (dir: string, opts: { dryRun: boolean; skip?: string[]; yes: boolean }) => {
     const rootDir = path.resolve(dir);
     const scanResult = await scanModelsDirectory(rootDir);
-    const plan = await createOrganizationPlan(scanResult);
+    const rawPlan = await createOrganizationPlan(scanResult);
+    const skippedPaths = opts.skip?.length ? matchSkipPatterns(rawPlan, opts.skip) : new Set<string>();
+    const plan = applySkippedSourcePaths(rawPlan, skippedPaths);
 
     const pending = plan.operations.filter((op) => op.status === 'pending');
+    const skipped = plan.operations.filter((op) => op.status === 'skipped');
     const organized = plan.operations.filter((op) => op.status === 'already-organized');
 
     console.log(`Organization Plan for: ${plan.rootDir}`);
     console.log(
-      `Total files: ${plan.operations.length} | Pending moves: ${pending.length} | Already organized: ${organized.length} | Conflicts: ${plan.conflicts.length}\n`
+      `Total files: ${plan.operations.length} | Pending moves: ${pending.length} | Skipped: ${skipped.length} | Already organized: ${organized.length} | Conflicts: ${plan.conflicts.length}\n`
     );
 
     for (const op of plan.operations) {
@@ -135,6 +150,8 @@ program
       const relDest = path.relative(rootDir, op.destinationPath);
       if (op.status === 'already-organized') {
         console.log(`  [OK]       (${op.role}) ${relSrc}`);
+      } else if (op.status === 'skipped') {
+        console.log(`  [SKIP]     (${op.role}) ${relSrc} -> ${relDest}`);
       } else if (op.status === 'conflict') {
         console.log(`  [CONFLICT] (${op.role}) ${relSrc} -> ${relDest} (${op.errorMessage})`);
       } else {

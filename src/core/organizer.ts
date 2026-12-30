@@ -49,8 +49,9 @@ export async function createOrganizationPlan(scanResult: ScanResult): Promise<Or
   const plannedDestinations = new Set<string>();
 
   for (const group of scanResult.groups) {
-    // 1. Plan main model quantization variants (including all shards)
+    // 1. Plan main model quantization variants (all shards + paired engram `.gguf_file` in the exact same folder)
     for (const variant of group.variants) {
+      const variantOps: FileMoveOperation[] = [];
       for (const shardFile of variant.allShardFiles) {
         const destPath = computeTargetFilePath(
           scanResult.rootDir,
@@ -66,8 +67,50 @@ export async function createOrganizationPlan(scanResult: ScanResult): Promise<Or
           group.family,
           group.modelName,
           plannedDestinations,
+          variant.quantization,
+          variant.id
+        );
+        variantOps.push(op);
+      }
+
+      // Paired engram `.gguf_file` MUST be moved into the exact same `<quantization>/` folder as its `.gguf` shards
+      for (const engramFile of variant.engramFiles ?? []) {
+        const destPath = computeTargetFilePath(
+          scanResult.rootDir,
+          group.family,
+          group.modelName,
+          engramFile.fileName,
           variant.quantization
         );
+        const op = await buildMoveOperation(
+          engramFile.filePath,
+          destPath,
+          'engram',
+          group.family,
+          group.modelName,
+          plannedDestinations,
+          variant.quantization,
+          variant.id
+        );
+        variantOps.push(op);
+      }
+
+      // Atomic co-location conflict protection: if any shard or paired engram file hits a conflict,
+      // prevent moving sibling pending files so we never split a model from its shards or engram file.
+      const hasShardConflict =
+        variantOps.length > 1 && variantOps.some((op) => op.status === 'conflict');
+      if (hasShardConflict) {
+        for (const op of variantOps) {
+          if (op.status === 'pending') {
+            plannedDestinations.delete(op.destinationPath);
+            op.status = 'conflict';
+            op.errorMessage =
+              'Skipped to avoid splitting co-located model files (shards / engram) due to conflict on a sibling file';
+          }
+        }
+      }
+
+      for (const op of variantOps) {
         operations.push(op);
         if (op.status === 'conflict') {
           conflicts.push(op);
@@ -131,11 +174,12 @@ export async function createOrganizationPlan(scanResult: ScanResult): Promise<Or
 async function buildMoveOperation(
   sourcePath: string,
   destinationPath: string,
-  role: 'model' | 'mmproj' | 'mtp',
+  role: 'model' | 'mmproj' | 'mtp' | 'engram',
   family: string,
   modelName: string,
   plannedDestinations: Set<string>,
-  quantization?: string
+  quantization?: string,
+  variantId?: string
 ): Promise<FileMoveOperation> {
   const resolvedSrc = path.resolve(sourcePath);
   const resolvedDest = path.resolve(destinationPath);
@@ -149,6 +193,7 @@ async function buildMoveOperation(
       family,
       modelName,
       quantization,
+      variantId,
       status: 'already-organized',
     };
   }
@@ -162,6 +207,7 @@ async function buildMoveOperation(
       family,
       modelName,
       quantization,
+      variantId,
       status: 'conflict',
       errorMessage: 'Multiple source files map to the same destination path',
     };
@@ -176,6 +222,7 @@ async function buildMoveOperation(
       family,
       modelName,
       quantization,
+      variantId,
       status: 'conflict',
       errorMessage: 'Destination file already exists on disk',
     };
@@ -189,6 +236,7 @@ async function buildMoveOperation(
     family,
     modelName,
     quantization,
+    variantId,
     status: 'pending',
   };
 }
@@ -256,6 +304,115 @@ export interface ExecuteOrganizationOptions {
   onProgress?: (progress: OrganizationProgressState) => void;
   /** Optional delay (ms) between file moves so UI can render and accept pause/cancel keys */
   interFileDelayMs?: number;
+  /** Optional set of resolved source file paths the user chose to skip during organization */
+  skippedSourcePaths?: ReadonlySet<string>;
+}
+
+/**
+ * Returns the resolved source path(s) to toggle when skipping/unskipping a single
+ * planned operation. For multi-part sharded models (`variantId` shared by multiple ops),
+ * returns all sibling shard paths so shards are never accidentally split across folders.
+ */
+export function getPlanSourcePathsForToggle(
+  plan: OrganizationPlan,
+  op: FileMoveOperation
+): string[] {
+  if (op.variantId) {
+    const siblings = plan.operations.filter(
+      (candidate) =>
+        candidate.variantId === op.variantId &&
+        (candidate.status === 'pending' || candidate.status === 'skipped')
+    );
+    if (siblings.length > 1) {
+      return siblings.map((s) => path.resolve(s.sourcePath));
+    }
+  }
+  return [path.resolve(op.sourcePath)];
+}
+
+/**
+ * Returns a new `OrganizationPlan` where any `'pending'` operation whose resolved
+ * `sourcePath` is in `skippedSourcePaths` is marked as `'skipped'`.
+ * Does not mutate the original plan.
+ */
+export function applySkippedSourcePaths(
+  plan: OrganizationPlan,
+  skippedSourcePaths: ReadonlySet<string>
+): OrganizationPlan {
+  if (skippedSourcePaths.size === 0) {
+    return {
+      ...plan,
+      operations: plan.operations.map((op) => ({ ...op })),
+    };
+  }
+
+  const normalizedSkipped = new Set(
+    Array.from(skippedSourcePaths).map((p) => path.resolve(p))
+  );
+
+  // If any shard of a multi-part variant is skipped, skip all sibling pending shards too
+  const skippedVariantIds = new Set<string>();
+  for (const op of plan.operations) {
+    if (op.variantId && normalizedSkipped.has(path.resolve(op.sourcePath))) {
+      skippedVariantIds.add(op.variantId);
+    }
+  }
+
+  const operations = plan.operations.map((op) => {
+    const resolvedSrc = path.resolve(op.sourcePath);
+    if (
+      op.status === 'pending' &&
+      (normalizedSkipped.has(resolvedSrc) ||
+        (op.variantId !== undefined && skippedVariantIds.has(op.variantId)))
+    ) {
+      return { ...op, status: 'skipped' as const };
+    }
+    return { ...op };
+  });
+
+  return {
+    ...plan,
+    operations,
+  };
+}
+
+/**
+ * Matches planned operations against user-provided skip patterns (glob `*` or case-insensitive substring
+ * matched against relative path, filename, modelName, or family) and returns matching resolved source paths.
+ */
+export function matchSkipPatterns(
+  plan: OrganizationPlan,
+  patterns: string[]
+): Set<string> {
+  const matched = new Set<string>();
+  const cleanedPatterns = patterns.map((p) => p.trim()).filter(Boolean);
+  if (cleanedPatterns.length === 0) return matched;
+
+  const regexes = cleanedPatterns.map((pat) => {
+    if (pat.includes('*') || pat.includes('?')) {
+      const escaped = pat
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*/g, '.*')
+        .replace(/\?/g, '.');
+      return new RegExp(`^${escaped}$`, 'i');
+    }
+    const escaped = pat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(escaped, 'i');
+  });
+
+  for (const op of plan.operations) {
+    if (op.status !== 'pending') continue;
+    const relSrc = path.relative(plan.rootDir, op.sourcePath);
+    const fileName = path.basename(op.sourcePath);
+    const candidates = [relSrc, fileName, op.modelName, op.family, op.variantId ?? ''];
+    if (regexes.some((rx) => candidates.some((c) => c && rx.test(c)))) {
+      for (const p of getPlanSourcePathsForToggle(plan, op)) {
+        matched.add(p);
+      }
+    }
+  }
+
+  return matched;
 }
 
 /**
@@ -270,6 +427,28 @@ export async function executeOrganizationPlan(
   const controller = options?.controller;
   const onProgress = options?.onProgress;
   const interFileDelayMs = options?.interFileDelayMs ?? 0;
+
+  // Apply any user-selected skips before computing progress totals
+  if (options?.skippedSourcePaths && options.skippedSourcePaths.size > 0) {
+    const normalizedSkipped = new Set(
+      Array.from(options.skippedSourcePaths).map((p) => path.resolve(p))
+    );
+    const skippedVariantIds = new Set<string>();
+    for (const op of plan.operations) {
+      if (op.variantId && normalizedSkipped.has(path.resolve(op.sourcePath))) {
+        skippedVariantIds.add(op.variantId);
+      }
+    }
+    for (const op of plan.operations) {
+      if (
+        op.status === 'pending' &&
+        (normalizedSkipped.has(path.resolve(op.sourcePath)) ||
+          (op.variantId !== undefined && skippedVariantIds.has(op.variantId)))
+      ) {
+        op.status = 'skipped';
+      }
+    }
+  }
 
   let movedCount = 0;
   let skippedCount = 0;
@@ -301,8 +480,11 @@ export async function executeOrganizationPlan(
 
   emitProgress(controller?.isPaused ? 'paused' : 'running');
 
-  for (const op of plan.operations) {
-    if (op.status === 'already-organized') {
+  let activeShardVariantId: string | undefined;
+
+  for (let opIdx = 0; opIdx < plan.operations.length; opIdx++) {
+    const op = plan.operations[opIdx]!;
+    if (op.status === 'already-organized' || op.status === 'skipped') {
       skippedCount++;
       continue;
     }
@@ -315,21 +497,29 @@ export async function executeOrganizationPlan(
       continue;
     }
 
-    // Check cancel/pause boundary BEFORE starting the next file move
-    if (controller?.isCancelled) {
-      break;
-    }
-    if (controller?.isPaused) {
-      emitProgress(
-        'paused',
-        path.relative(plan.rootDir, op.sourcePath),
-        path.relative(plan.rootDir, op.destinationPath)
-      );
-      await controller.waitIfPaused();
-      if (controller.isCancelled) {
+    // Only honor pause/cancel boundaries between distinct variants so we don't leave
+    // a multi-part sharded model half-moved across two directories.
+    const continuingSameShardSet =
+      Boolean(activeShardVariantId) && op.variantId === activeShardVariantId;
+
+    if (!continuingSameShardSet) {
+      if (controller?.isCancelled) {
         break;
       }
+      if (controller?.isPaused) {
+        emitProgress(
+          'paused',
+          path.relative(plan.rootDir, op.sourcePath),
+          path.relative(plan.rootDir, op.destinationPath)
+        );
+        await controller.waitIfPaused();
+        if (controller.isCancelled) {
+          break;
+        }
+      }
     }
+
+    activeShardVariantId = op.variantId;
 
     const relSrc = path.relative(plan.rootDir, op.sourcePath);
     const relDest = path.relative(plan.rootDir, op.destinationPath);
@@ -357,13 +547,22 @@ export async function executeOrganizationPlan(
       await new Promise((resolve) => setTimeout(resolve, interFileDelayMs));
     }
 
-    // Check pause boundary right AFTER finishing the file move
-    if (controller?.isPaused && !controller?.isCancelled) {
-      emitProgress('paused', relSrc, relDest);
-      await controller.waitIfPaused();
-    }
-    if (controller?.isCancelled) {
-      break;
+    // Check whether the next pending operation belongs to the same multi-part shard set
+    const nextPendingOp = plan.operations
+      .slice(opIdx + 1)
+      .find((candidate) => candidate.status === 'pending');
+    const moreShardsInSameSet =
+      Boolean(op.variantId) && nextPendingOp?.variantId === op.variantId;
+
+    if (!moreShardsInSameSet) {
+      activeShardVariantId = undefined;
+      if (controller?.isPaused && !controller?.isCancelled) {
+        emitProgress('paused', relSrc, relDest);
+        await controller.waitIfPaused();
+      }
+      if (controller?.isCancelled) {
+        break;
+      }
     }
   }
 
@@ -422,6 +621,9 @@ export function collectGroupFilePaths(group: ModelGroup): string[] {
   for (const variant of group.variants) {
     for (const shard of variant.allShardFiles) {
       paths.add(shard.filePath);
+    }
+    for (const engram of variant.engramFiles ?? []) {
+      paths.add(engram.filePath);
     }
   }
   for (const mm of group.mmprojFiles) {

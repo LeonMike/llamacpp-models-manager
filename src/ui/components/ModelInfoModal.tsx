@@ -37,6 +37,8 @@ export interface ModelInfoModalData {
   isMoe: boolean;
   ffnEnabled: boolean;
   modelFile?: ScannedGgufFile;
+  shardFiles?: ScannedGgufFile[];
+  engramFiles?: ScannedGgufFile[];
   modelMetadata?: GgufHeaderMetadata | null;
   mmprojFile?: ScannedGgufFile;
   mmprojMetadata?: GgufHeaderMetadata | null;
@@ -101,6 +103,8 @@ export function buildModelInfoLines(data: ModelInfoModalData): ModelInfoLine[] {
     isMoe,
     ffnEnabled,
     modelFile,
+    shardFiles,
+    engramFiles,
     mmprojFile,
     draftFile,
   } = data;
@@ -257,7 +261,52 @@ export function buildModelInfoLines(data: ModelInfoModalData): ModelInfoLine[] {
     value: quantLabel,
     valueColor: 'green',
   });
-  if (modelFile?.fileSize !== undefined) {
+  const effectiveShards =
+    shardFiles && shardFiles.length > 0 ? shardFiles : modelFile ? [modelFile] : [];
+  const expectedShardTotal = Math.max(
+    1,
+    meta?.splitCount ?? 1,
+    ...effectiveShards.map((s) => s.shard?.total ?? 1)
+  );
+  const isMultiShard = effectiveShards.length > 1 || expectedShardTotal > 1;
+
+  if (isMultiShard && effectiveShards.length > 0) {
+    const totalBytes = effectiveShards.reduce((sum, s) => sum + s.fileSize, 0);
+    lines.push({
+      kind: 'kv',
+      label: 'Total Size',
+      value: `${formatBytesCompact(totalBytes)} (${effectiveShards.length}/${expectedShardTotal} shards)`,
+      valueColor: effectiveShards.length < expectedShardTotal ? 'red' : 'white',
+    });
+
+    const uniqueDirs = Array.from(new Set(effectiveShards.map((s) => path.dirname(s.filePath))));
+    if (uniqueDirs.length > 1) {
+      lines.push({
+        kind: 'warn',
+        label: 'Shard Co-location',
+        value: `⚠ Scattered across ${uniqueDirs.length} folders — run Organize in Tab 3`,
+        valueColor: 'red',
+      });
+    } else {
+      lines.push({
+        kind: 'kv',
+        label: 'Shard Co-location',
+        value: `All ${effectiveShards.length} shard(s) in same folder ✓`,
+        valueColor: 'green',
+      });
+    }
+
+    for (const sf of effectiveShards) {
+      const idx = sf.shard?.index ?? 1;
+      const total = sf.shard?.total ?? expectedShardTotal;
+      lines.push({
+        kind: 'kv',
+        label: `Shard ${idx}/${total}`,
+        value: `${sf.fileName} (${formatBytesCompact(sf.fileSize)})`,
+        valueColor: sf.isFaulty ? 'red' : 'gray',
+      });
+    }
+  } else if (modelFile?.fileSize !== undefined) {
     lines.push({
       kind: 'kv',
       label: 'File Size',
@@ -394,6 +443,23 @@ export function buildModelInfoLines(data: ModelInfoModalData): ModelInfoLine[] {
         label: 'Chat Template',
         value: tplText,
         valueColor: meta.hasChatTemplate ? 'green' : 'yellow',
+      });
+    }
+  }
+
+  // 5a. External Engram / PLE Sidecar Files (`.gguf_file`)
+  if (engramFiles && engramFiles.length > 0) {
+    lines.push({ kind: 'section', text: 'External Engram / Sidecar Files (.gguf_file)' });
+    const modelDir = modelFile ? path.dirname(modelFile.filePath) : undefined;
+    for (const ef of engramFiles) {
+      const sameFolder = !modelDir || path.dirname(ef.filePath) === modelDir;
+      lines.push({
+        kind: sameFolder ? 'kv' : 'warn',
+        label: 'Engram File',
+        value: `${ef.fileName} (${formatBytesCompact(ef.fileSize)})${
+          sameFolder ? ' — same folder ✓' : ' — ⚠ different folder (run Organize)'
+        }`,
+        valueColor: sameFolder ? 'yellow' : 'red',
       });
     }
   }

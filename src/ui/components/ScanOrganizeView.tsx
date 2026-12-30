@@ -11,7 +11,11 @@ import {
   ScannedGgufFile,
   ScanResult,
 } from '../../types/index.js';
-import { collectGroupFilePaths } from '../../core/organizer.js';
+import {
+  applySkippedSourcePaths,
+  collectGroupFilePaths,
+  getPlanSourcePathsForToggle,
+} from '../../core/organizer.js';
 import { computeScrollWindow, truncateMiddle } from '../hooks/useTerminalSize.js';
 import {
   ORGANIZE_PROGRESS_BAR_HEIGHT,
@@ -28,7 +32,7 @@ export interface ScanOrganizeViewProps {
   lastResult?: OrganizationResult | null;
   onClearLastResult?: () => void;
   onRescan: () => Promise<void>;
-  onStartOrganize: () => void;
+  onStartOrganize: (skippedSourcePaths: ReadonlySet<string>) => void;
   onDeleteModelFiles?: (filePaths: string[], label: string) => Promise<ModelDeletionResult>;
   onSubScreenChange?: (inSubScreen: boolean) => void;
   contentHeight: number;
@@ -65,6 +69,15 @@ export type GroupNavRow =
       siblingCount: number;
     }
   | {
+      type: 'engram';
+      groupKey: string;
+      group: ModelGroup;
+      variant: QuantizedModelVariant;
+      file: ScannedGgufFile;
+      siblingIndex: number;
+      siblingCount: number;
+    }
+  | {
       type: 'mmproj';
       groupKey: string;
       group: ModelGroup;
@@ -92,8 +105,12 @@ export function buildGroupNavRows(
   const rows: GroupNavRow[] = [];
   for (const group of groups) {
     const groupKey = getGroupKey(group);
+    const engramCount = group.variants.reduce(
+      (sum, v) => sum + (v.engramFiles?.length ?? 0),
+      0
+    );
     const childCount =
-      group.variants.length + group.mmprojFiles.length + group.mtpFiles.length;
+      group.variants.length + engramCount + group.mmprojFiles.length + group.mtpFiles.length;
     const isExpanded = expandedGroupKeys.has(groupKey);
 
     rows.push({
@@ -115,6 +132,17 @@ export function buildGroupNavRows(
           siblingIndex: siblingIndex++,
           siblingCount: childCount,
         });
+        for (const engram of variant.engramFiles ?? []) {
+          rows.push({
+            type: 'engram',
+            groupKey,
+            group,
+            variant,
+            file: engram,
+            siblingIndex: siblingIndex++,
+            siblingCount: childCount,
+          });
+        }
       }
       for (const file of group.mmprojFiles) {
         rows.push({
@@ -152,12 +180,27 @@ export function buildDeleteTargetForGroupRow(row: GroupNavRow): PendingDeleteTar
     };
   }
   if (row.type === 'variant') {
-    const paths = row.variant.allShardFiles.map((s) => s.filePath);
+    const paths = [
+      ...row.variant.allShardFiles.map((s) => s.filePath),
+      ...(row.variant.engramFiles ?? []).map((e) => e.filePath),
+    ];
     if (paths.length === 0) return null;
-    const shardSuffix = paths.length > 1 ? `, ${paths.length} shards` : '';
+    const shardSuffix =
+      row.variant.allShardFiles.length > 1 ? `, ${row.variant.allShardFiles.length} shards` : '';
+    const engramSuffix =
+      (row.variant.engramFiles?.length ?? 0) > 0
+        ? `, +${row.variant.engramFiles!.length} engram`
+        : '';
     return {
-      label: `[${row.group.family}] ${row.group.modelName} (${row.variant.quantization}${shardSuffix})`,
+      label: `[${row.group.family}] ${row.group.modelName} (${row.variant.quantization}${shardSuffix}${engramSuffix})`,
       filePaths: paths,
+      returnSubView: 'groups',
+    };
+  }
+  if (row.type === 'engram') {
+    return {
+      label: `engram ${row.file.fileName}`,
+      filePaths: [row.file.filePath],
       returnSubView: 'groups',
     };
   }
@@ -202,6 +245,7 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
   const [selectedIndex, setSelectedIndex] = useState(0);
   // Collapsed by default so families/groups are not expanded automatically
   const [expandedGroupKeys, setExpandedGroupKeys] = useState<Set<string>>(() => new Set());
+  const [skippedSourcePaths, setSkippedSourcePaths] = useState<Set<string>>(() => new Set());
   const [pendingDelete, setPendingDelete] = useState<PendingDeleteTarget | null>(null);
   const [lastDeleteResult, setLastDeleteResult] = useState<{
     label: string;
@@ -219,11 +263,90 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
     onSubScreenChange?.(next !== 'groups');
   };
 
-  const pendingMoves = plan.operations.filter((op) => op.status === 'pending');
-  const alreadyOrganized = plan.operations.filter(
+  // Prune stale skipped paths whenever a fresh plan is generated (e.g. after rescan/organize)
+  useEffect(() => {
+    const validSources = new Set(
+      plan.operations
+        .filter((op) => op.status === 'pending' || op.status === 'skipped')
+        .map((op) => path.resolve(op.sourcePath))
+    );
+    setSkippedSourcePaths((prev) => {
+      if (prev.size === 0) return prev;
+      const next = new Set<string>();
+      for (const p of prev) {
+        if (validSources.has(p)) {
+          next.add(p);
+        }
+      }
+      return next.size === prev.size ? prev : next;
+    });
+  }, [plan]);
+
+  const effectivePlan = useMemo(
+    () => (isOrganizing ? plan : applySkippedSourcePaths(plan, skippedSourcePaths)),
+    [plan, skippedSourcePaths, isOrganizing]
+  );
+
+  const actionablePlanPaths = useMemo(() => {
+    const set = new Set<string>();
+    for (const op of plan.operations) {
+      if (op.status === 'pending' || op.status === 'skipped') {
+        set.add(path.resolve(op.sourcePath));
+      }
+    }
+    return set;
+  }, [plan.operations]);
+
+  const pendingMoves = effectivePlan.operations.filter((op) => op.status === 'pending');
+  const skippedMoves = effectivePlan.operations.filter((op) => op.status === 'skipped');
+  const alreadyOrganized = effectivePlan.operations.filter(
     (op) => op.status === 'already-organized' || op.status === 'moved'
   );
   const faultyFiles = scanResult.faultyFiles ?? scanResult.files.filter((f) => Boolean(f.isFaulty));
+
+  const toggleSkipPaths = (rawPaths: string[]) => {
+    const targetPaths = rawPaths
+      .map((p) => path.resolve(p))
+      .filter((p) => actionablePlanPaths.has(p));
+    if (targetPaths.length === 0) return;
+
+    setSkippedSourcePaths((prev) => {
+      const next = new Set(prev);
+      const allSkipped = targetPaths.every((p) => next.has(p));
+      for (const p of targetPaths) {
+        if (allSkipped) {
+          next.delete(p);
+        } else {
+          next.add(p);
+        }
+      }
+      return next;
+    });
+  };
+
+  const toggleSkipAllPending = () => {
+    const allActionable = Array.from(actionablePlanPaths);
+    if (allActionable.length === 0) return;
+    setSkippedSourcePaths((prev) => {
+      const allSkipped = allActionable.every((p) => prev.has(p));
+      return allSkipped ? new Set() : new Set(allActionable);
+    });
+  };
+
+  const getSkipSummaryForPaths = (rawPaths: string[]): { skipped: number; total: number } => {
+    let total = 0;
+    let skipped = 0;
+    for (const rp of rawPaths) {
+      const resolved = path.resolve(rp);
+      if (actionablePlanPaths.has(resolved)) {
+        total++;
+        if (skippedSourcePaths.has(resolved)) {
+          skipped++;
+        }
+      }
+    }
+    return { skipped, total };
+  };
 
   const groupNavRows = useMemo(
     () => buildGroupNavRows(scanResult.groups, expandedGroupKeys),
@@ -235,7 +358,7 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
       ? groupNavRows.length
       : subView === 'faulty-files'
       ? faultyFiles.length
-      : plan.operations.length;
+      : effectivePlan.operations.length;
 
   useEffect(() => {
     setSelectedIndex((prev) => Math.min(prev, Math.max(0, activeListLength - 1)));
@@ -357,7 +480,7 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
         if (input === 'y' || input === 'Y' || key.return) {
           setSubView('preview-plan');
           setSelectedIndex(0);
-          onStartOrganize();
+          onStartOrganize(skippedSourcePaths);
         } else if (input === 'n' || input === 'N' || input === 'q' || key.escape) {
           setSubView('preview-plan');
         }
@@ -401,6 +524,32 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
         }
       } else if (subView === 'groups' && input === 'a') {
         toggleExpandAllGroups();
+      } else if ((input === 's' || input === 'x') && (subView === 'groups' || subView === 'preview-plan')) {
+        if (subView === 'groups') {
+          const row = groupNavRows[safeSelectedIndex];
+          if (row?.type === 'group-header') {
+            toggleSkipPaths(collectGroupFilePaths(row.group));
+          } else if (row?.type === 'variant') {
+            toggleSkipPaths([
+              ...row.variant.allShardFiles.map((s) => s.filePath),
+              ...(row.variant.engramFiles ?? []).map((e) => e.filePath),
+            ]);
+          } else if (row?.type === 'engram') {
+            toggleSkipPaths([
+              ...row.variant.allShardFiles.map((s) => s.filePath),
+              ...(row.variant.engramFiles ?? []).map((e) => e.filePath),
+            ]);
+          } else if (row?.type === 'mmproj' || row?.type === 'mtp') {
+            toggleSkipPaths([row.file.filePath]);
+          }
+        } else if (subView === 'preview-plan') {
+          const op = effectivePlan.operations[safeSelectedIndex];
+          if (op && (op.status === 'pending' || op.status === 'skipped')) {
+            toggleSkipPaths(getPlanSourcePathsForToggle(effectivePlan, op));
+          }
+        }
+      } else if (input === 'S' && (subView === 'groups' || subView === 'preview-plan')) {
+        toggleSkipAllPending();
       } else if (input === 'p') {
         setSubView(subView === 'groups' ? 'preview-plan' : 'groups');
         setSelectedIndex(0);
@@ -503,11 +652,11 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
   const visibleGroupRows = groupNavRows.slice(groupsWindow.startIndex, groupsWindow.endIndex);
 
   const planWindow = computeScrollWindow(
-    plan.operations.length,
+    effectivePlan.operations.length,
     safeSelectedIndex,
     Math.max(3, contentHeight - 7 - progressBarRows)
   );
-  const visibleOps = plan.operations.slice(planWindow.startIndex, planWindow.endIndex);
+  const visibleOps = effectivePlan.operations.slice(planWindow.startIndex, planWindow.endIndex);
 
   const faultyWindow = computeScrollWindow(
     faultyFiles.length,
@@ -549,6 +698,14 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
               {pendingMoves.length}
             </Text>
           </Text>
+          {skippedMoves.length > 0 && (
+            <Text wrap="truncate-end">
+              Skipped:{' '}
+              <Text bold color="magenta">
+                {skippedMoves.length}
+              </Text>
+            </Text>
+          )}
           <Text wrap="truncate-end">
             Organized: <Text bold color="green">{alreadyOrganized.length}</Text>
           </Text>
@@ -576,8 +733,8 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
                   organizeProgress?.status === 'paused' ? 'Continue' : 'Pause'
                 } │ [c] Cancel`
               : subView === 'groups'
-              ? `[Space/Enter] Expand │ [a] All │ [d] Delete │ [p] Plan │ [f] Faulty (${faultyFiles.length}) │ [r] Rescan │ [o] Organize`
-              : `[p] Groups │ [f] Faulty (${faultyFiles.length}) │ [d] Delete │ [r] Rescan │ [o] Organize`}
+              ? `[Space] Expand │ [s] Skip │ [S] Skip All │ [d] Del │ [p] Plan │ [f] Faulty (${faultyFiles.length}) │ [r] Rescan │ [o] Organize`
+              : `[s] Skip │ [S] Skip All │ [p] Groups │ [f] Faulty (${faultyFiles.length}) │ [d] Del │ [r] Rescan │ [o] Organize`}
           </Text>
         </Box>
       </Box>
@@ -693,7 +850,9 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
           flexShrink={0}
         >
           <Text bold color="yellow" wrap="truncate-end">
-            ⚠ Confirm In-Place Directory Organization ({pendingMoves.length} file moves)
+            ⚠ Confirm In-Place Directory Organization ({pendingMoves.length} file move
+            {pendingMoves.length === 1 ? '' : 's'}
+            {skippedMoves.length > 0 ? `, ${skippedMoves.length} skipped` : ''})
           </Text>
           <Text wrap="truncate-end">
             Target tree: <Text color="cyan">{`<family>/<model-name>/<quantization>/`}</Text> (shared{' '}
@@ -742,6 +901,7 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
 
               if (row.type === 'group-header') {
                 const { group, isExpanded } = row;
+                const groupSkip = getSkipSummaryForPaths(collectGroupFilePaths(group));
                 return (
                   <Box
                     key={`group::${row.groupKey}`}
@@ -751,16 +911,29 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
                     overflowX="hidden"
                   >
                     <Text
-                      color={isSelected ? 'cyan' : 'white'}
+                      color={isSelected ? 'cyan' : groupSkip.total > 0 && groupSkip.skipped === groupSkip.total ? 'gray' : 'white'}
                       bold
+                      dimColor={groupSkip.total > 0 && groupSkip.skipped === groupSkip.total}
                       underline={isSelected}
                       wrap="truncate-end"
                     >
                       {isSelected ? '❯' : ' '} {isExpanded ? '▼' : '▶'} [{group.family}] {group.modelName}
                     </Text>
+                    {groupSkip.skipped > 0 && (
+                      <Text color="magenta" bold underline={isSelected} wrap="truncate-end">
+                        {groupSkip.skipped === groupSkip.total
+                          ? '[SKIPPED]'
+                          : `[~SKIP ${groupSkip.skipped}/${groupSkip.total}]`}
+                      </Text>
+                    )}
                     <Text color="gray" underline={isSelected} wrap="truncate-end">
                       ({group.variants.length} quant{group.variants.length === 1 ? '' : 's'})
                     </Text>
+                    {group.variants.some((v) => (v.engramFiles?.length ?? 0) > 0) && (
+                      <Text color="yellow" bold underline={isSelected} wrap="truncate-end">
+                        [+engram]
+                      </Text>
+                    )}
                     {group.mmprojFiles.length > 0 && (
                       <Text color="magenta" bold underline={isSelected} wrap="truncate-end">
                         [+mmproj]
@@ -784,6 +957,8 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
 
               if (row.type === 'variant') {
                 const v = row.variant;
+                const varSkip = getSkipSummaryForPaths(v.allShardFiles.map((s) => s.filePath));
+                const isVarSkipped = varSkip.total > 0 && varSkip.skipped === varSkip.total;
                 return (
                   <Box
                     key={`variant::${row.groupKey}::${v.id}`}
@@ -796,6 +971,11 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
                     <Text color={isSelected ? 'cyan' : 'gray'} bold={isSelected}>
                       {isSelected ? '❯' : ' '} {branch}
                     </Text>
+                    {isVarSkipped && (
+                      <Text color="magenta" bold underline={isSelected} wrap="truncate-end">
+                        [SKIPPED]
+                      </Text>
+                    )}
                     <Text
                       color={v.isFaulty ? 'red' : isSelected ? 'cyan' : 'green'}
                       bold={isSelected || v.isFaulty}
@@ -813,15 +993,24 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
                       {truncateMiddle(v.primaryFile.fileName, Math.max(20, innerWidth - 54))}
                     </Text>
                     <Text
-                      color={v.primaryFile.fileSize === 0 ? 'red' : 'gray'}
+                      color={
+                        (v.totalFileSize ?? v.primaryFile.fileSize) === 0 ? 'red' : 'gray'
+                      }
                       underline={isSelected}
                       wrap="truncate-end"
                     >
-                      ({formatByteSize(v.primaryFile.fileSize)})
+                      ({formatByteSize(v.totalFileSize ?? v.primaryFile.fileSize)})
                     </Text>
-                    {v.allShardFiles.length > 1 && (
-                      <Text color="yellow" underline={isSelected} wrap="truncate-end">
-                        ({v.allShardFiles.length} shards)
+                    {(v.allShardFiles.length > 1 || (v.primaryFile.shard?.total ?? 1) > 1) && (
+                      <Text
+                        color={v.isFaulty || v.shardsScattered ? 'red' : 'yellow'}
+                        bold={Boolean(v.isFaulty || v.shardsScattered)}
+                        underline={isSelected}
+                        wrap="truncate-end"
+                      >
+                        ({v.allShardFiles.length}/
+                        {Math.max(1, ...v.allShardFiles.map((s) => s.shard?.total ?? 1))} shards
+                        {v.shardsScattered ? ' · scattered' : ''})
                       </Text>
                     )}
                     {v.isFaulty ? (
@@ -837,8 +1026,63 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
                 );
               }
 
+              if (row.type === 'engram') {
+                const ef = row.file;
+                const efSkip = getSkipSummaryForPaths([ef.filePath]);
+                const isEfSkipped = efSkip.total > 0 && efSkip.skipped === efSkip.total;
+                return (
+                  <Box
+                    key={`engram::${row.groupKey}::${ef.filePath}`}
+                    gap={1}
+                    paddingLeft={3}
+                    paddingRight={1}
+                    width={innerWidth}
+                    overflowX="hidden"
+                  >
+                    <Text color={isSelected ? 'cyan' : 'gray'} bold={isSelected}>
+                      {isSelected ? '❯' : ' '} {branch}
+                    </Text>
+                    {isEfSkipped && (
+                      <Text color="magenta" bold underline={isSelected} wrap="truncate-end">
+                        [SKIPPED]
+                      </Text>
+                    )}
+                    <Text
+                      color={ef.isFaulty ? 'red' : isSelected ? 'cyan' : 'yellow'}
+                      bold={isSelected || ef.isFaulty}
+                      underline={isSelected}
+                      wrap="truncate-end"
+                    >
+                      Engram ({row.variant.quantization}):
+                    </Text>
+                    <Text
+                      color={isSelected ? 'cyan' : 'white'}
+                      bold={isSelected}
+                      underline={isSelected}
+                      wrap="truncate-end"
+                    >
+                      {truncateMiddle(ef.fileName, Math.max(20, innerWidth - 45))}
+                    </Text>
+                    <Text
+                      color={ef.fileSize === 0 ? 'red' : 'gray'}
+                      underline={isSelected}
+                      wrap="truncate-end"
+                    >
+                      ({formatByteSize(ef.fileSize)})
+                    </Text>
+                    {ef.isFaulty && (
+                      <Text color="red" bold underline={isSelected} wrap="truncate-end">
+                        ⚠ {ef.faultMessage}
+                      </Text>
+                    )}
+                  </Box>
+                );
+              }
+
               if (row.type === 'mmproj') {
                 const mm = row.file;
+                const mmSkip = getSkipSummaryForPaths([mm.filePath]);
+                const isMmSkipped = mmSkip.total > 0 && mmSkip.skipped === mmSkip.total;
                 return (
                   <Box
                     key={`mmproj::${row.groupKey}::${mm.filePath}`}
@@ -851,6 +1095,11 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
                     <Text color={isSelected ? 'cyan' : 'gray'} bold={isSelected}>
                       {isSelected ? '❯' : ' '} {branch}
                     </Text>
+                    {isMmSkipped && (
+                      <Text color="magenta" bold underline={isSelected} wrap="truncate-end">
+                        [SKIPPED]
+                      </Text>
+                    )}
                     <Text
                       color={mm.isFaulty ? 'red' : isSelected ? 'cyan' : 'magenta'}
                       bold={isSelected || mm.isFaulty}
@@ -884,6 +1133,8 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
               }
 
               const mtp = row.file;
+              const mtpSkip = getSkipSummaryForPaths([mtp.filePath]);
+              const isMtpSkipped = mtpSkip.total > 0 && mtpSkip.skipped === mtpSkip.total;
               return (
                 <Box
                   key={`mtp::${row.groupKey}::${mtp.filePath}`}
@@ -896,6 +1147,11 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
                   <Text color={isSelected ? 'cyan' : 'gray'} bold={isSelected}>
                     {isSelected ? '❯' : ' '} {branch}
                   </Text>
+                  {isMtpSkipped && (
+                    <Text color="magenta" bold underline={isSelected} wrap="truncate-end">
+                      [SKIPPED]
+                    </Text>
+                  )}
                   <Text
                     color={mtp.isFaulty ? 'red' : isSelected ? 'cyan' : 'blue'}
                     bold={isSelected || mtp.isFaulty}
@@ -1031,7 +1287,12 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
               Dry-Run Directory Organization Plan ({`<family>/<model-name>/<quantization>/`}):
             </Text>
             <Text color="yellow" bold wrap="truncate-end">
-              [{safeSelectedIndex + 1}/{ Math.max(1, plan.operations.length) }] {pendingMoves.length > 0 ? 'Press [o] to execute moves' : 'All organized'}
+              [{safeSelectedIndex + 1}/{Math.max(1, effectivePlan.operations.length)}]{' '}
+              {pendingMoves.length > 0
+                ? `[s] Skip │ [S] All │ [o] Execute (${pendingMoves.length})`
+                : skippedMoves.length > 0
+                ? `All pending skipped (${skippedMoves.length}) — [s/S] to include`
+                : 'All organized'}
             </Text>
           </Box>
 
@@ -1041,7 +1302,7 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
             </Text>
           )}
 
-          {plan.operations.length === 0 ? (
+          {effectivePlan.operations.length === 0 ? (
             <Text color="gray" wrap="truncate-end">
               No operations planned.
             </Text>
@@ -1051,11 +1312,14 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
               const isSelected = idx === safeSelectedIndex;
               const relSrc = path.relative(scanResult.rootDir, op.sourcePath);
               const relDest = path.relative(scanResult.rootDir, op.destinationPath);
+              const isSkipped = op.status === 'skipped';
               const statusColor =
                 op.status === 'already-organized' || op.status === 'moved'
                   ? 'green'
                   : op.status === 'conflict' || op.status === 'error'
                   ? 'red'
+                  : isSkipped
+                  ? 'magenta'
                   : 'yellow';
               const pathBudget = Math.max(18, Math.floor((innerWidth - 32) / 2));
 
@@ -1076,9 +1340,11 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
                     <Text color="gray" wrap="truncate-end">
                       ({op.role})
                     </Text>
-                    <Text wrap="truncate-end">{truncateMiddle(relSrc, pathBudget)}</Text>
-                    <Text color="cyan">→</Text>
-                    <Text color="green" wrap="truncate-end">
+                    <Text dimColor={isSkipped} wrap="truncate-end">
+                      {truncateMiddle(relSrc, pathBudget)}
+                    </Text>
+                    <Text color={isSkipped ? 'gray' : 'cyan'}>→</Text>
+                    <Text color={isSkipped ? 'gray' : 'green'} dimColor={isSkipped} wrap="truncate-end">
                       {truncateMiddle(relDest, pathBudget)}
                     </Text>
                   </Box>
@@ -1096,7 +1362,7 @@ export const ScanOrganizeView: React.FC<ScanOrganizeViewProps> = ({
 
           {planWindow.hasMoreBelow && (
             <Text color="gray" dimColor wrap="truncate-end">
-              ↓ ({plan.operations.length - planWindow.endIndex} more below)
+              ↓ ({effectivePlan.operations.length - planWindow.endIndex} more below)
             </Text>
           )}
         </Box>

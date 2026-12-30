@@ -239,6 +239,8 @@ export function getHotkeysHelpForContext(
               { key: 'Space / ← / →', description: 'Expand or collapse a model group to inspect quants, mmproj & mtp' },
               { key: 'a', description: 'Expand or collapse all model groups' },
               { key: 'p', description: 'Toggle between Model Groups and Organization Dry-Run Preview' },
+              { key: 's / x', description: 'Skip or include selected model group, variant, file, or move step' },
+              { key: 'S (Shift+S)', description: 'Skip all or include all pending organization moves' },
               { key: 'o', description: 'Execute in-place directory organization (with confirmation)' },
               { key: 'f', description: 'Toggle Faulty / Corrupted GGUF Files view' },
               { key: 'd / Delete', description: 'Delete selected model group, variant, or file from disk' },

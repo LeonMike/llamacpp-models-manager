@@ -317,6 +317,10 @@ function isInterestingGgufKey(key: string): boolean {
     key.endsWith('.expert_count') ||
     key.endsWith('.expert_used_count') ||
     key.endsWith('.nextn_predict_layers') ||
+    key.includes('engram') ||
+    key.includes('gguf_file') ||
+    key.endsWith('.ple.file') ||
+    key.endsWith('_file') ||
     key.includes('mtp') ||
     key.includes('draft') ||
     key.includes('eagle')
@@ -450,6 +454,23 @@ export async function readGgufHeader(filePath: string): Promise<GgufHeaderMetada
         ? rawKv['general.license']
         : undefined;
 
+    // Collect any external sidecar / engram filenames referenced in GGUF metadata
+    const referencedFilesSet = new Set<string>();
+    for (const [k, v] of Object.entries(rawKv)) {
+      if (typeof v !== 'string') continue;
+      const trimmed = v.trim();
+      if (!trimmed) continue;
+      if (
+        /\.gguf_file$/i.test(trimmed) ||
+        ((k.includes('engram') || k.includes('ple') || k.endsWith('_file') || k.endsWith('.file')) &&
+          /\.gguf(?:_file)?$/i.test(trimmed))
+      ) {
+        referencedFilesSet.add(path.basename(trimmed));
+      }
+    }
+    const referencedFiles =
+      referencedFilesSet.size > 0 ? Array.from(referencedFilesSet) : undefined;
+
     return {
       version,
       tensorCount,
@@ -506,6 +527,7 @@ export async function readGgufHeader(filePath: string): Promise<GgufHeaderMetada
       clipImageSize: toSafeNumber(rawKv['clip.vision.image_size']),
       splitNo: toSafeNumber(rawKv['split.no']),
       splitCount: toSafeNumber(rawKv['split.count']),
+      referencedFiles,
       rawKv,
     };
   } catch {
@@ -518,22 +540,28 @@ export async function readGgufHeader(filePath: string): Promise<GgufHeaderMetada
 }
 
 /**
- * Extracts multi-part shard info if filename matches `*-00001-of-00003.gguf`.
+ * Extracts multi-part shard info if filename matches `*-00001-of-00003.gguf`
+ * (or flexible digit/separator variants like `_0001_of_0002.gguf`).
  */
 export function parseShardInfo(fileName: string): ShardInfo | undefined {
-  const match = fileName.match(/^(.*)-(\d{5})-of-(\d{5})\.gguf$/i);
+  const match = fileName.match(/^(.*)[-_.](\d{2,5})[-_]of[-_](\d{2,5})\.gguf$/i);
   if (!match) {
+    return undefined;
+  }
+  const index = parseInt(match[2], 10);
+  const total = parseInt(match[3], 10);
+  if (!Number.isFinite(index) || !Number.isFinite(total) || index < 1 || total < 1) {
     return undefined;
   }
   return {
     baseFilename: `${match[1]}.gguf`,
-    index: parseInt(match[2], 10),
-    total: parseInt(match[3], 10),
+    index,
+    total,
   };
 }
 
 const QUANT_REGEX =
-  /(?:^|[-_.])((?:I?Q[1-8](?:_[01KMSXL]+)*|BF16|F16|F32|FP16|FP32|TQ[12]_0)(?:[-_](?:S|M|L|XS|XXS|NL|4_4|4_8|8_8))?)(?=$|[-_.])/i;
+  /(?:^|[-_.])((?:UD[-_])?(?:I?Q[1-8](?:_[01KMSXL]+)*|BF16|F16|F32|FP16|FP32|TQ[12]_0|MXFP4(?:_MOE)?)(?:[-_](?:S|M|L|XS|XXS|NL|XL|4_4|4_8|8_8|MOE))?)(?=$|[-_.])/i;
 
 /**
  * Extracts quantization string from filename or GGUF `general.file_type`.
@@ -541,11 +569,14 @@ const QUANT_REGEX =
 export function detectQuantization(fileName: string, metadata: GgufHeaderMetadata | null): string {
   // Strip shard suffix before matching quantization
   const shard = parseShardInfo(fileName);
-  const cleanName = (shard ? shard.baseFilename : fileName).replace(/\.gguf$/i, '');
+  const cleanName = (shard ? shard.baseFilename : fileName).replace(/\.gguf(?:_file)?$/i, '');
 
   const match = cleanName.match(QUANT_REGEX);
   if (match && match[1]) {
-    const q = match[1].toUpperCase().replace(/-/g, '_');
+    let q = match[1].toUpperCase().replace(/-/g, '_');
+    if (q.startsWith('UD_')) {
+      q = `UD-${q.slice(3)}`;
+    }
     if (q === 'FP16') return 'F16';
     if (q === 'FP32') return 'F32';
     return q;
@@ -559,11 +590,20 @@ export function detectQuantization(fileName: string, metadata: GgufHeaderMetadat
 }
 
 /**
- * Classifies whether a GGUF file is a main `model`, a multimodal projector (`mmproj`),
- * or a Multi-Token Prediction / speculative draft model (`mtp`).
+ * Classifies whether a GGUF/sidecar file is a main `model`, a multimodal projector (`mmproj`),
+ * a Multi-Token Prediction / speculative draft model (`mtp`), or an external `engram` (`.gguf_file`) table.
  */
 export function detectModelRole(fileName: string, metadata: GgufHeaderMetadata | null): GgufModelRole {
   const lowerName = fileName.toLowerCase();
+
+  // Check external Engram / PLE sidecar indicators (`.gguf_file` or explicit engram token/header)
+  if (
+    lowerName.endsWith('.gguf_file') ||
+    /(?:^|[-_.])(engram)(?:$|[-_.])/i.test(lowerName) ||
+    metadata?.rawKv['general.type'] === 'engram'
+  ) {
+    return 'engram';
+  }
 
   // Check mmproj indicators
   if (
@@ -588,6 +628,7 @@ export function detectModelRole(fileName: string, metadata: GgufHeaderMetadata |
 }
 
 const KNOWN_FAMILIES: Array<{ pattern: RegExp; family: string }> = [
+  { pattern: /qwen4/i, family: 'qwen4' },
   { pattern: /qwen3/i, family: 'qwen3' },
   { pattern: /qwen2\.?5/i, family: 'qwen2' },
   { pattern: /qwen2/i, family: 'qwen2' },
@@ -645,7 +686,7 @@ export function deriveCleanModelName(
   }
 
   const shard = parseShardInfo(fileName);
-  const baseFile = (shard ? shard.baseFilename : fileName).replace(/\.gguf$/i, '');
+  const baseFile = (shard ? shard.baseFilename : fileName).replace(/\.gguf(?:_file)?$/i, '');
 
   const cleaned = stripQuantAndRoleTokens(baseFile, quantization);
   if (cleaned.length > 0) {
@@ -662,25 +703,27 @@ export function deriveCleanModelName(
 export function stripQuantAndRoleTokens(raw: string, quantization: string): string {
   let s = raw;
 
-  // Strip common role prefixes/suffixes (mmproj, mtp, draft)
-  s = s.replace(/^(?:mmproj|projector|mtp|draft)[-_.]*/i, '');
-  s = s.replace(/[-_.]*(?:mmproj|projector|mtp|draft)(?=$|[-_.])/gi, '');
+  // Strip common role prefixes/suffixes (mmproj, mtp, draft, engram, ple)
+  s = s.replace(/^(?:mmproj|projector|mtp|draft|engram|ple)[-_.]*/i, '');
+  s = s.replace(/[-_.]*(?:mmproj|projector|mtp|draft|engram|ple)(?=$|[-_.])/gi, '');
 
   // Strip explicit quantization token if known
   if (quantization && quantization !== 'UNKNOWN') {
-    const escapedQuant = quantization.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/_/g, '[-_]');
+    const escapedQuant = quantization
+      .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      .replace(/[-_]/g, '[-_]');
     const quantPattern = new RegExp(`(?:^|[-_.])${escapedQuant}(?=$|[-_.])`, 'ig');
     s = s.replace(quantPattern, '');
   }
 
-  // Also strip any trailing standard quant token (e.g., -F16, -BF16, -Q4_K_M, -f32)
+  // Also strip any trailing standard quant token (e.g., -F16, -BF16, -UD-Q4_K_M, -f32)
   s = s.replace(
-    /[-_.](?:I?Q[1-8](?:[-_][01KMSXL]+)*|BF16|F16|F32|FP16|FP32|TQ[12]_0)(?:[-_](?:S|M|L|XS|XXS|NL))?$/i,
+    /[-_.](?:UD[-_])?(?:I?Q[1-8](?:[-_][01KMSXL]+)*|BF16|F16|F32|FP16|FP32|TQ[12]_0|MXFP4(?:[-_]MOE)?)(?:[-_](?:S|M|L|XS|XXS|NL|XL|MOE))?$/i,
     ''
   );
 
-  // Clean up leading/trailing separators and "-gguf" suffix
-  s = s.replace(/[-_.]*gguf$/i, '');
+  // Clean up leading/trailing separators and "-gguf" / "-gguf_file" suffix
+  s = s.replace(/[-_.]*gguf(?:_file)?$/i, '');
   s = s.replace(/^[-_.]+|[-_.]+$/g, '');
 
   return s || raw;
@@ -892,7 +935,20 @@ export async function inspectGgufFile(filePath: string): Promise<ScannedGgufFile
   const headerParsed = metadata !== null;
   const effectiveMetadata: GgufHeaderMetadata = metadata ?? { rawKv: {} };
 
-  const shard = parseShardInfo(fileName);
+  let shard = parseShardInfo(fileName);
+  if (
+    !shard &&
+    effectiveMetadata.splitCount !== undefined &&
+    effectiveMetadata.splitCount > 1 &&
+    effectiveMetadata.splitNo !== undefined &&
+    effectiveMetadata.splitNo >= 0
+  ) {
+    shard = {
+      index: effectiveMetadata.splitNo + 1,
+      total: effectiveMetadata.splitCount,
+      baseFilename: fileName,
+    };
+  }
   const role = detectModelRole(fileName, metadata);
   const quantization = detectQuantization(fileName, metadata);
   const family = detectModelFamily(fileName, metadata);
@@ -902,20 +958,25 @@ export async function inspectGgufFile(filePath: string): Promise<ScannedGgufFile
   let isFaulty = false;
   let faultReason: GgufFaultReason | undefined;
   let faultMessage: string | undefined;
+  const isSidecarGgufFile = fileName.toLowerCase().endsWith('.gguf_file');
 
   if (stat.size === 0) {
     isFaulty = true;
     faultReason = 'empty-file';
     faultMessage = 'Empty file (0 bytes) — corrupted or failed download (re-download or delete)';
-  } else if (stat.size < 24) {
+  } else if (!isSidecarGgufFile && stat.size < 24) {
     isFaulty = true;
     faultReason = 'truncated-header';
     faultMessage = `Truncated file (${stat.size} bytes < 24-byte GGUF header) — re-download or delete`;
-  } else if (!headerParsed) {
+  } else if (!isSidecarGgufFile && !headerParsed) {
     isFaulty = true;
     faultReason = 'invalid-header';
     faultMessage = 'Invalid or corrupted GGUF header — re-download or delete';
-  } else if (effectiveMetadata.tensorCount !== undefined && effectiveMetadata.tensorCount === 0n) {
+  } else if (
+    headerParsed &&
+    effectiveMetadata.tensorCount !== undefined &&
+    effectiveMetadata.tensorCount === 0n
+  ) {
     isFaulty = true;
     faultReason = 'zero-tensors';
     faultMessage = 'GGUF header reports 0 tensors (empty weights) — re-download or delete';

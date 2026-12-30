@@ -2,6 +2,7 @@ import * as fs from 'node:fs/promises';
 
 export type SyntheticKvEntry =
   | { key: string; type: 'string'; value: string }
+  | { key: string; type: 'uint16'; value: number }
   | { key: string; type: 'uint32'; value: number }
   | { key: string; type: 'bool'; value: boolean }
   | { key: string; type: 'float32'; value: number }
@@ -40,6 +41,11 @@ export function buildSyntheticGgufBuffer(
     if (entry.type === 'string') {
       typeBuf.writeUInt32LE(8, 0); // GgufValueType.STRING = 8
       chunks.push(typeBuf, writeString(entry.value));
+    } else if (entry.type === 'uint16') {
+      typeBuf.writeUInt32LE(2, 0); // GgufValueType.UINT16 = 2
+      const valBuf = Buffer.alloc(2);
+      valBuf.writeUInt16LE(entry.value, 0);
+      chunks.push(typeBuf, valBuf);
     } else if (entry.type === 'uint32') {
       typeBuf.writeUInt32LE(4, 0); // GgufValueType.UINT32 = 4
       const valBuf = Buffer.alloc(4);

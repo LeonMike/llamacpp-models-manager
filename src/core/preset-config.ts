@@ -13,7 +13,7 @@ import {
   VALUELESS_FLAG_MARKER,
 } from '../types/index.js';
 import { computeTargetFilePath } from './organizer.js';
-import { detectMoeModel, detectSpecDraftType } from './gguf-parser.js';
+import { detectMoeModel, detectSpecDraftType, parseShardInfo } from './gguf-parser.js';
 
 export const KNOWN_COMMON_KEYS = [
   'jinja',
@@ -696,6 +696,15 @@ export function buildModelCatalog(
         variant.primaryFile.isMoe ??
         detectMoeModel(variant.primaryFile.fileName, variant.primaryFile.metadata);
 
+      const shardFiles =
+        variant.allShardFiles.length > 0 ? variant.allShardFiles : [variant.primaryFile];
+      const expectedShardTotal = Math.max(
+        1,
+        ...shardFiles.map((f) => f.shard?.total ?? 1)
+      );
+      const totalFileSize =
+        variant.totalFileSize ?? shardFiles.reduce((sum, f) => sum + f.fileSize, 0);
+
       entries.push({
         variantId: variant.id,
         family: group.family,
@@ -703,6 +712,14 @@ export function buildModelCatalog(
         quantization: variant.quantization,
         modelPath,
         isMoe,
+        shardCount: shardFiles.length,
+        expectedShardTotal,
+        totalFileSize,
+        allShardFiles: shardFiles,
+        engramFiles: variant.engramFiles,
+        shardsScattered: variant.shardsScattered,
+        isFaulty: variant.isFaulty,
+        faultMessages: variant.faultMessages,
         availableMmprojFiles: group.mmprojFiles,
         availableMtpFiles: group.mtpFiles,
         primaryMmprojPath,
@@ -797,12 +814,17 @@ export function getSectionsForCatalogEntry(
   models: Record<string, ModelPresetSection>
 ): ModelPresetSection[] {
   const targetBasename = path.basename(entry.modelPath).toLowerCase();
+  const targetShardBase = parseShardInfo(path.basename(entry.modelPath))?.baseFilename.toLowerCase();
   const matched: ModelPresetSection[] = [];
 
   for (const sec of Object.values(models)) {
     const secBasename = sec.model ? path.basename(sec.model).toLowerCase() : '';
+    const secShardBase = sec.model
+      ? parseShardInfo(path.basename(sec.model))?.baseFilename.toLowerCase()
+      : undefined;
     if (
       secBasename === targetBasename ||
+      (targetShardBase !== undefined && secShardBase === targetShardBase) ||
       sec.sectionId.toLowerCase() === entry.variantId.toLowerCase() ||
       sec.sectionId.toLowerCase().startsWith(`${entry.variantId.toLowerCase()}-`)
     ) {
@@ -889,22 +911,42 @@ export function syncPresetWithScan(
 
   const catalog = buildModelCatalog(scanResult, options);
 
-  // Group all existing sections by normalized model filename so multiple configurations of the same model are preserved!
+  // Group all existing sections by normalized model filename (and shard baseFilename) so
+  // multiple configurations of the same model are preserved even if a preset referenced another shard!
   const existingByFile = new Map<string, ModelPresetSection[]>();
+  const existingByShardBase = new Map<string, ModelPresetSection[]>();
   for (const sec of Object.values(baseDoc.models)) {
     if (sec.model) {
-      const key = path.basename(sec.model).toLowerCase();
+      const base = path.basename(sec.model);
+      const key = base.toLowerCase();
       const list = existingByFile.get(key) ?? [];
       list.push(sec);
       existingByFile.set(key, list);
+
+      const shardInfo = parseShardInfo(base);
+      if (shardInfo) {
+        const shardKey = shardInfo.baseFilename.toLowerCase();
+        const shardList = existingByShardBase.get(shardKey) ?? [];
+        shardList.push(sec);
+        existingByShardBase.set(shardKey, shardList);
+      }
     }
   }
 
   const updatedModels: Record<string, ModelPresetSection> = {};
 
   for (const entry of catalog) {
-    const fileKey = path.basename(entry.modelPath).toLowerCase();
-    const priorList = existingByFile.get(fileKey) ?? [];
+    const entryBase = path.basename(entry.modelPath);
+    const fileKey = entryBase.toLowerCase();
+    const entryShardInfo = parseShardInfo(entryBase);
+    const priorList = [
+      ...(existingByFile.get(fileKey) ?? []),
+      ...(entryShardInfo
+        ? (existingByShardBase.get(entryShardInfo.baseFilename.toLowerCase()) ?? []).filter(
+            (s) => !(existingByFile.get(fileKey) ?? []).includes(s)
+          )
+        : []),
+    ];
 
     // Also check if there was a section keyed by `entry.variantId` without a matching basename
     if (priorList.length === 0 && baseDoc.models[entry.variantId]) {

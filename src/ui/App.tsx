@@ -16,6 +16,7 @@ import {
 } from '../types/index.js';
 import { scanModelsDirectory } from '../core/scanner.js';
 import {
+  applySkippedSourcePaths,
   createOrganizationController,
   createOrganizationPlan,
   deleteModelFiles,
@@ -297,54 +298,64 @@ export const App: React.FC<AppProps> = ({
     }
   }, [modelsDir, presetPath, presetDoc, testSettings]);
 
-  const handleStartOrganize = useCallback(() => {
-    if (!plan || organizeControllerRef.current) {
-      return;
-    }
-    const ctrl = createOrganizationController();
-    organizeControllerRef.current = ctrl;
-    setLastOrganizeResult(null);
-    setStatusMessage(
-      'Organizing GGUF files in-place... ([p] Pause/Continue │ [c] Cancel)'
-    );
+  const handleStartOrganize = useCallback(
+    (skippedSourcePaths?: ReadonlySet<string>) => {
+      if (!plan || organizeControllerRef.current) {
+        return;
+      }
+      const workingPlan =
+        skippedSourcePaths && skippedSourcePaths.size > 0
+          ? applySkippedSourcePaths(plan, skippedSourcePaths)
+          : plan;
+      const ctrl = createOrganizationController();
+      organizeControllerRef.current = ctrl;
+      setLastOrganizeResult(null);
+      setPlan(workingPlan);
+      setStatusMessage(
+        'Organizing GGUF files in-place... ([p] Pause/Continue │ [c] Cancel)'
+      );
 
-    void executeOrganizationPlan(plan, {
-      controller: ctrl,
-      interFileDelayMs: 25,
-      onProgress: (prog) => {
-        setOrganizeProgress({ ...prog });
-      },
-    })
-      .then(async (result) => {
-        organizeControllerRef.current = null;
-        setOrganizeProgress(null);
-        setLastOrganizeResult(result);
-
-        const rescanned = await scanModelsDirectory(modelsDir);
-        const newPlan = await createOrganizationPlan(rescanned);
-        const synced = syncPresetWithScan(rescanned, presetDocRef.current, {
-          useOrganizedPaths: false,
-        });
-
-        setScanResult(rescanned);
-        setPlan(newPlan);
-        setPresetDoc(synced);
-        if (result.movedCount > 0) {
-          setHasUnsavedChanges(true);
-        }
-        setStatusMessage(
-          result.cancelled
-            ? `Organization cancelled after moving ${result.movedCount} file(s).`
-            : `Organized ${result.movedCount} file(s). Press Ctrl+S to save updated paths to ${presetPath}.`
-        );
+      void executeOrganizationPlan(workingPlan, {
+        controller: ctrl,
+        interFileDelayMs: 25,
+        onProgress: (prog) => {
+          setOrganizeProgress({ ...prog });
+        },
       })
-      .catch((err) => {
-        organizeControllerRef.current = null;
-        setOrganizeProgress(null);
-        const msg = err instanceof Error ? err.message : String(err);
-        setStatusMessage(`Organization error: ${msg}`);
-      });
-  }, [plan, modelsDir, presetPath]);
+        .then(async (result) => {
+          organizeControllerRef.current = null;
+          setOrganizeProgress(null);
+          setLastOrganizeResult(result);
+
+          const rescanned = await scanModelsDirectory(modelsDir);
+          const newPlan = await createOrganizationPlan(rescanned);
+          const synced = syncPresetWithScan(rescanned, presetDocRef.current, {
+            useOrganizedPaths: false,
+          });
+
+          setScanResult(rescanned);
+          setPlan(newPlan);
+          setPresetDoc(synced);
+          if (result.movedCount > 0) {
+            setHasUnsavedChanges(true);
+          }
+          setStatusMessage(
+            result.cancelled
+              ? `Organization cancelled after moving ${result.movedCount} file(s).`
+              : `Organized ${result.movedCount} file(s)${
+                  result.skippedCount > 0 ? ` (${result.skippedCount} skipped)` : ''
+                }. Press Ctrl+S to save updated paths to ${presetPath}.`
+          );
+        })
+        .catch((err) => {
+          organizeControllerRef.current = null;
+          setOrganizeProgress(null);
+          const msg = err instanceof Error ? err.message : String(err);
+          setStatusMessage(`Organization error: ${msg}`);
+        });
+    },
+    [plan, modelsDir, presetPath]
+  );
 
   const handleDeleteModelFiles = useCallback(
     async (filePaths: string[], label: string): Promise<ModelDeletionResult> => {
